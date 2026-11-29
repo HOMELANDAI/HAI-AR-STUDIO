@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -12,7 +15,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      # Bootstrap CI: lockfile is not yet generated. Replace with npm ci once it is committed.
-      - run: npm install --no-audit --no-fund
-      - run: npm run check
-      - run: npm run build
+      # Node 22 ships npm 10.x; Arborist may crash while resolving
+      # Vitest/Vite optional peers with "Cannot read properties of null
+      # (reading 'edgesOut')". Use a fixed npm 11 release instead.
+      - name: Use npm 11 (Arborist peer-resolution fix)
+        run: npm install --global npm@11.21.2
+      - name: Show toolchain versions
+        run: node --version && npm --version
+      # Bootstrap only: repository has no package-lock.json yet.
+      # After generating/reviewing and committing a lockfile, replace
+      # this with "npm ci --no-audit --no-fund".
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Typecheck and unit tests
+        run: npm run check
+      - name: Build
+        run: npm run build
