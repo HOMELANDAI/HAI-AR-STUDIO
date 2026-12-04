@@ -1,8 +1,11 @@
 import { Canvas, useFrame } from '@react-three/fiber'
 import { OrbitControls, Sparkles, Text } from '@react-three/drei'
-import { useRef } from 'react'
+import { useRef, useState } from 'react'
 import type { Group } from 'three'
 import type { HelmetPreset } from '../../domain/presets'
+import { RenderBoundary } from './RenderBoundary'
+import { isWebGLAvailable } from './webgl'
+import './WebGLUnavailable.css'
 
 function Helmet({ preset }: { preset: HelmetPreset }) {
   const group = useRef<Group>(null)
@@ -69,16 +72,39 @@ function Helmet({ preset }: { preset: HelmetPreset }) {
   )
 }
 
-export function HelmetScene({ preset }: { preset: HelmetPreset }) {
+function WebGLUnavailable() {
   return (
-    <Canvas dpr={[1, 1.75]} camera={{ position: [0, 0.1, 4.8], fov: 35 }} gl={{ antialias: true }} shadows fallback={<div className="canvas-fallback">WebGL unavailable. 3D preview requires a compatible browser/GPU.</div>}>
-      <color attach="background" args={['#0b1020']} />
-      <ambientLight intensity={1.5} />
-      <directionalLight position={[3, 4, 5]} intensity={3.2} color="#e2f5ff" />
-      <directionalLight position={[-4, 0, -3]} intensity={2.8} color={preset.accent} />
-      <Helmet preset={preset} />
-      <Sparkles count={24} size={2.2} color={preset.accent} opacity={0.4} speed={0.3} scale={[4, 3, 3]} />
-      <OrbitControls enablePan={false} minDistance={3.4} maxDistance={7.2} autoRotate={false} />
-    </Canvas>
+    <div className="canvas-fallback" role="alert">
+      <strong>3D preview unavailable</strong>
+      <span>
+        WebGL could not start in this browser. Turn on hardware acceleration or use a current Chrome or Edge on a
+        machine with a GPU. The rest of the workspace still works.
+      </span>
+    </div>
+  )
+}
+
+export function HelmetScene({ preset }: { preset: HelmetPreset }) {
+  // Probe once per mount. If WebGL is off, <Canvas> must never be mounted:
+  // its renderer init throws and, without a boundary, blanks the whole app.
+  const [webglOk] = useState(() => isWebGLAvailable())
+  if (!webglOk) return <WebGLUnavailable />
+  return (
+    // Safety net for anything the probe cannot predict (context creation
+    // failing later, driver errors, a failed render).
+    <RenderBoundary
+      fallback={<WebGLUnavailable />}
+      onError={(error) => console.error('HelmetScene 3D preview failed:', error)}
+    >
+      <Canvas dpr={[1, 1.75]} camera={{ position: [0, 0.1, 4.8], fov: 35 }} gl={{ antialias: true }} shadows>
+        <color attach="background" args={['#0b1020']} />
+        <ambientLight intensity={1.5} />
+        <directionalLight position={[3, 4, 5]} intensity={3.2} color="#e2f5ff" />
+        <directionalLight position={[-4, 0, -3]} intensity={2.8} color={preset.accent} />
+        <Helmet preset={preset} />
+        <Sparkles count={24} size={2.2} color={preset.accent} opacity={0.4} speed={0.3} scale={[4, 3, 3]} />
+        <OrbitControls enablePan={false} minDistance={3.4} maxDistance={7.2} autoRotate={false} />
+      </Canvas>
+    </RenderBoundary>
   )
 }
