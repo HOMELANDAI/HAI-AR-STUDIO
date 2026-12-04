@@ -1,9 +1,10 @@
 import { Canvas, useFrame } from '@react-three/fiber'
-import { OrbitControls, Sparkles, Text } from '@react-three/drei'
+import { OrbitControls, Sparkles } from '@react-three/drei'
 import { useRef, useState } from 'react'
 import type { Group } from 'three'
 import type { HelmetPreset } from '../../domain/presets'
 import { RenderBoundary } from './RenderBoundary'
+import { VisorLabel } from './VisorLabel'
 import { isWebGLAvailable } from './webgl'
 import './WebGLUnavailable.css'
 
@@ -40,18 +41,7 @@ function Helmet({ preset }: { preset: HelmetPreset }) {
         <sphereGeometry args={[1, 40, 20]} />
         <meshBasicMaterial color="#050710" transparent opacity={0.86} />
       </mesh>
-      <Text
-        position={[0, 0.17, 1.178]}
-        rotation={[0, 0, 0]}
-        fontSize={0.15}
-        letterSpacing={0.08}
-        color={preset.accent}
-        anchorX="center"
-        anchorY="middle"
-        maxWidth={1.6}
-      >
-        BARS LOADED
-      </Text>
+      <VisorLabel text="BARS LOADED" color={preset.accent} position={[0, 0.17, 1.178]} />
       <mesh position={[0, -0.64, 0.77]} rotation={[0.15, 0, 0]} scale={[0.9, 0.25, 0.42]}>
         <boxGeometry args={[1.55, 0.76, 0.5]} />
         <meshStandardMaterial color={preset.shell} metalness={0.8} roughness={0.23} />
