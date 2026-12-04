@@ -11,11 +11,13 @@ This repository is the **source of truth for executable code**. The HAI KNOWLEDG
 ## Quick start
 
 1. Install Node.js 22.16+ and Git.
-2. Run `npm install`.
+2. Run `npm ci` (clean install from the committed `package-lock.json`).
 3. Run `npm run dev` and open the displayed localhost URL.
 4. Run `npm run check`, `npm test`, and `npm run build`.
 
-The initial bootstrap does not include an npm lockfile because dependency installation was not available in the authoring environment. Generate and commit `package-lock.json` using a trusted local install before changing CI to `npm ci`.
+`package-lock.json` is committed and CI installs with `npm ci`. Only run `npm install <package>` when you are intentionally changing dependencies, and commit the updated lockfile in the same pull request.
+
+The 3D preview makes no network requests beyond the local dev server (no CDN fonts or assets), and shows a fallback panel instead of a blank page when WebGL is unavailable.
 
 ## Project principles
 
