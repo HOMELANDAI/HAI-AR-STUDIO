@@ -1,8 +1,16 @@
 name: Foundation CI
 
+# Runs on every pull request, and on main after a merge. Feature branches get
+# CI through their pull request, so a push does not run it twice.
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A newer push to the same pull request cancels the older, now-useless run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -15,18 +23,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      # Node 22 ships npm 10.x; Arborist may crash while resolving
-      # Vitest/Vite optional peers with "Cannot read properties of null
-      # (reading 'edgesOut')". Use a fixed npm 11 release instead.
-      - name: Use npm 11 (Arborist peer-resolution fix)
-        run: npm install --global npm@11.21.2
+          cache: npm
       - name: Show toolchain versions
         run: node --version && npm --version
-      # Bootstrap only: repository has no package-lock.json yet.
-      # After generating/reviewing and committing a lockfile, replace
-      # this with "npm ci --no-audit --no-fund".
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+      # package-lock.json is committed, so installs are exact and repeatable.
+      # The earlier npm 11 workaround is no longer needed: with a lockfile the
+      # npm 10 that ships with Node 22 installs cleanly (verified with npm
+      # 10.9.9 and 11.21.2).
+      - name: Install dependencies (clean, from lockfile)
+        run: npm ci --no-audit --no-fund
       - name: Typecheck and unit tests
         run: npm run check
       - name: Build
