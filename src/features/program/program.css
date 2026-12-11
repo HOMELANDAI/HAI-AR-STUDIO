@@ -1,0 +1,7 @@
+.hai-program{position:fixed;inset:0;background:#000;overflow:hidden;color:#fff;display:grid;place-items:center;font:16px/1.5 system-ui,sans-serif}
+.hai-program>canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.hai-program-input{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+.hai-program-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.hai-program-slate{position:relative;z-index:1;max-width:660px;margin:20px;padding:24px;background:#111827;border:1px solid #475569;border-radius:12px}
+.hai-program-slate h1{font-size:22px;margin:0 0 12px}
+.hai-program-slate button{margin:4px 8px 4px 0;padding:10px 16px}

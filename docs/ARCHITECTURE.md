@@ -35,3 +35,14 @@ The M0 helmet is procedural Three.js geometry. It cannot be advertised as a Glow
 - Production capture compositing technique and OBS source strategy.
 - Multi-person face/body tracking, calibration, quality thresholds.
 - Runtime licensing, hardware constraints and deployment strategy.
+
+## ADR-007 (proposed for acceptance): one opaque program renderer
+A dedicated `/program` route owns webcam RGB capture and renders the exact owned camera snapshot and its matching face result into one WebGL output. The Studio route does not open a second camera. OBS Browser Source is the preferred candidate after CEF camera, graphics and sustained dual-output testing. Keep opaque Window Capture of the same route as fallback; consider Spout2 only after native-renderer justification. No automatic OBS upgrade or permission bypass. If tracking is lost, render camera only; on camera failure use a safe slate. External source stall detection is still required.
+
+## ADR-008 (proposed for acceptance): explicit canonical geometry and frame identity
+Pinned MediaPipe 0.10.21 task pose is column-major, canonical centimeters to estimated virtual camera centimeters; use meter-domain basis conversion and the source 63-degree vertical-FOV candidate. Preserve aspect and reject mismatched frame generation/sequence or stale result. This is not a calibrated physical depth pose. Additional filtering and worker/GPU selection require measured benchmarks; do not infer hand occlusion from binary person segmentation.
+
+## ADR-009 (proposed for acceptance): observed production state and authenticated revision selection
+Use obs-websocket v5 independent StartStream/StartRecord requests, events plus polled progress, unknown on disconnect or stale evidence. The program output and encoder activity are separate. Bridge listens loopback with validated Origin/Host, authenticated session and role; firewall OBS itself, since connecting to localhost is not binding it. Signed QR selects only an approved immutable revision; durable atomic nonce/revocation enforcement required. No OBS secrets in browsers. Admission/readback/QR helpers are testable primitives, not a running service.
+
+See [outside review disposition](research/OUTSIDE_REVIEW_INTEGRATION_2026-12-04.md) and [program preflight](acceptance/PROGRAM_PREFLIGHT.md). These ADRs are candidate implementation decisions; no hardware acceptance or production certification is implied.

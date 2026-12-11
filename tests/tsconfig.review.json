@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "outDir": "../.review-test-build",
+    "rootDir": "../src/features",
+    "skipLibCheck": true
+  },
+  "files": [
+    "../src/features/tracking/canonicalPose.ts",
+    "../src/features/camera/frameCoherence.ts",
+    "../src/features/production/obsOutputState.ts",
+    "../src/features/program/metrics.ts"
+  ]
+}
