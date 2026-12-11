@@ -10,6 +10,25 @@ export type ProgramReport = { state: 'idle'|'requesting'|'camera-only'|'tracking
 const MAX_AGE_MS = 250 // Initial prototype policy; validate on target hardware.
 const CAMERA_STALL_MS = 2000
 
+function cameraErrorMessage(error: unknown): string {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    return 'Camera access requires localhost or HTTPS and a browser with camera support.'
+  }
+  if (error instanceof DOMException) {
+    switch (error.name) {
+      case 'NotAllowedError':
+      case 'SecurityError':
+        return 'Camera access was denied or blocked. Check site permissions before retrying.'
+      case 'NotFoundError':
+      case 'OverconstrainedError':
+        return 'No compatible camera was found. Connect a camera and retry.'
+      case 'NotReadableError':
+        return 'Could not read the camera. Close other apps using it and retry.'
+    }
+  }
+  return 'Could not start the camera. Check the camera connection and retry.'
+}
+
 async function createTracker() {
   const response = await fetch('/vision/manifest.json', {cache:'no-store',redirect:'error'})
   if (!response.ok) throw new Error('Run npm run setup:vision before opening the program.')
@@ -94,7 +113,22 @@ export class ProgramRuntime {
       this.gl ??= new THREE.WebGLRenderer({canvas:this.canvas,alpha:false,antialias:true})
       this.gl.setPixelRatio(1);this.gl.autoClear=false;this.gl.outputColorSpace=THREE.SRGBColorSpace;this.gl.toneMapping=THREE.AgXToneMapping
       this.black()
-      if(!await this.provider.open(()=>{if(generation===this.generation)this.fail('Camera disconnected.')})||generation!==this.generation)return
+    } catch {
+      if (generation === this.generation) this.fail('3D rendering is unavailable. Enable WebGL 2 and retry.')
+      return
+    }
+
+    try {
+      const opened = await this.provider.open(() => {
+        if (generation === this.generation) this.fail('Camera disconnected.')
+      })
+      if (!opened || generation !== this.generation) return
+    } catch (error) {
+      if (generation === this.generation) this.fail(cameraErrorMessage(error))
+      return
+    }
+
+    try {
       this.lastFrameMs=performance.now()
       this.emit('camera-only','Camera active; preparing face model.')
       this.schedule(generation)
@@ -107,7 +141,7 @@ export class ProgramRuntime {
         if(generation===this.generation)this.emit('camera-only','Tracking unavailable; camera-only output. Check local vision setup.')
       }
     }catch{
-      if(generation===this.generation)this.fail('Camera or renderer unavailable. Check permissions and WebGL.')
+      if(generation===this.generation)this.fail('Could not start program output. Retry or reload the renderer.')
     }
   }
   private schedule(generation:number){

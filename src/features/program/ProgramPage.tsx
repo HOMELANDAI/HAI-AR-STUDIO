@@ -24,6 +24,7 @@ export default function ProgramPage(){
       <p>Allow camera access only with performer consent. The effect is experimental procedural geometry; no face geometry is saved by HAI. SDK metrics must be audited. OBS may record or broadcast the composite independently.</p>
       <button disabled={report.state==='requesting'} onClick={()=>{void runtime.current?.start()}}>Start local camera</button>
       <button onClick={()=>runtime.current?.stop()}>Stop / cancel</button><p>Press Escape in this page or OBS Interact to stop. Close this page before opening another camera renderer.</p>
+      <a href="/">Back to design workspace</a>
     </section>}
   </main>
 }

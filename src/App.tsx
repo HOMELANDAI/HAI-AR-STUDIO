@@ -89,6 +89,7 @@ export default function App() {
                 <div><span>Producer QR controls</span><strong className="pending">Not implemented</strong></div>
               </div>
               <div className="hint">This page does not start or stop livestreams or recordings. OBS control requires an authenticated backend bridge and real hardware testing.</div>
+              <div className="action-row"><a className="secondary" href="/program">Open camera preflight</a></div>
             </>}
             {notice && <p className="notice" role="status">{notice}</p>}
           </section>
