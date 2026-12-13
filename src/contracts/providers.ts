@@ -107,6 +107,7 @@ export type ShowCommand =
   | 'status'
   | 'disable-effect'
   | 'select-approved-revision'
+  | 'set-program-scene'
   | 'start-stream'
   | 'stop-stream'
   | 'start-record'
