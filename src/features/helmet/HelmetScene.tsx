@@ -1,62 +1,222 @@
 import { Canvas, useFrame } from '@react-three/fiber'
 import { OrbitControls, Sparkles } from '@react-three/drei'
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
+import { MathUtils } from 'three'
 import type { Group } from 'three'
-import type { HelmetPreset } from '../../domain/presets'
+import { normalizePreset } from '../../domain/presets'
+import type { HelmetPreset, NormalizedHelmetPreset } from '../../domain/presets'
 import { RenderBoundary } from './RenderBoundary'
 import { VisorLabel } from './VisorLabel'
 import { isWebGLAvailable } from './webgl'
 import './WebGLUnavailable.css'
 
-function Helmet({ preset }: { preset: HelmetPreset }) {
-  const group = useRef<Group>(null)
+export interface HelmetSceneProps {
+  preset: HelmetPreset
+  /** Renders the canonical adult head wireframe & HAI axis triad (+X, +Y, -Z) for fit inspection. */
+  showCalibrationGuide?: boolean
+  /** Camera preset angle trigger ('front' | 'three-quarter' | 'profile'). */
+  cameraView?: 'three-quarter' | 'front' | 'profile'
+}
+
+/**
+ * Canonical head reference volume scaled to the schematic scene's display units
+ * (1 scene unit ~= 0.105 m canonical head radius). When `occluderEnabled` is true
+ * and guide wireframe is off, renders depth-only (`colorWrite={false}`) just like
+ * `/program` so rear collar and ear geometry occlude realistically behind the head.
+ */
+function CanonicalHeadVolume({
+  occluderEnabled,
+  showGuide,
+}: {
+  occluderEnabled: boolean
+  showGuide: boolean
+}) {
+  return (
+    <group position={[0, -0.04, -0.08]}>
+      {occluderEnabled && (
+        <mesh renderOrder={-1} scale={[0.88, 1.06, 0.96]}>
+          <sphereGeometry args={[0.96, 32, 24]} />
+          <meshBasicMaterial colorWrite={false} depthWrite={true} />
+        </mesh>
+      )}
+      {showGuide && (
+        <>
+          <mesh scale={[0.89, 1.07, 0.97]}>
+            <sphereGeometry args={[0.96, 20, 14]} />
+            <meshBasicMaterial color="#38bdf8" wireframe transparent opacity={0.34} />
+          </mesh>
+          {/* Canonical HAI axes: +X right (cyan), +Y up (emerald), +Z out of face / -Z camera forward (amber) */}
+          <mesh position={[0.75, 0.04, 0]}>
+            <boxGeometry args={[1.5, 0.018, 0.018]} />
+            <meshBasicMaterial color="#38bdf8" />
+          </mesh>
+          <mesh position={[0, 0.79, 0]}>
+            <boxGeometry args={[0.018, 1.5, 0.018]} />
+            <meshBasicMaterial color="#34d399" />
+          </mesh>
+          <mesh position={[0, 0.04, 0.75]}>
+            <boxGeometry args={[0.018, 0.018, 1.5]} />
+            <meshBasicMaterial color="#f59e0b" />
+          </mesh>
+        </>
+      )}
+    </group>
+  )
+}
+
+function Helmet({
+  preset,
+  showCalibrationGuide,
+}: {
+  preset: NormalizedHelmetPreset
+  showCalibrationGuide: boolean
+}) {
+  const outerRef = useRef<Group>(null)
   useFrame(({ clock }) => {
-    if (group.current) {
-      group.current.rotation.y = preset.animated
-        ? Math.sin(clock.elapsedTime * 0.35) * 0.1
-        : 0
-      group.current.position.y = preset.animated
-        ? Math.sin(clock.elapsedTime * 0.65) * 0.045
+    if (outerRef.current) {
+      outerRef.current.rotation.y = preset.animated
+        ? -0.17 + Math.sin(clock.elapsedTime * 0.4) * 0.11
+        : -0.17
+      outerRef.current.position.y = preset.animated
+        ? Math.sin(clock.elapsedTime * 0.7) * 0.04
         : 0
     }
   })
+
+  // Convert meter attachment trims (0.105 m ~= 1 scene unit) into schematic preview space.
+  const trimY = preset.offsetY / 0.105
+  const trimZ = preset.offsetZ / 0.105
+  const pitchRad = MathUtils.degToRad(preset.pitchDeg)
+
   return (
-    <group ref={group} rotation={[0, -0.17, 0]}>
-      <mesh castShadow scale={[1.16, 1.2, 1]} position={[0, 0, 0]}>
-        <sphereGeometry args={[1, 48, 32]} />
-        <meshPhysicalMaterial color={preset.shell} metalness={0.68} roughness={0.23} clearcoat={0.7} />
-      </mesh>
-      <mesh scale={[1.11, 0.56, 0.18]} position={[0, 0.1, 0.92]}>
-        <sphereGeometry args={[1, 40, 20]} />
-        <meshPhysicalMaterial
-          color={preset.visor}
-          emissive={preset.visor}
-          emissiveIntensity={preset.glow * 0.75}
-          metalness={0.55}
-          roughness={0.16}
-          clearcoat={0.95}
+    <group ref={outerRef} rotation={[0, -0.17, 0]}>
+      <CanonicalHeadVolume
+        occluderEnabled={preset.occluderEnabled}
+        showGuide={showCalibrationGuide}
+      />
+
+      <group
+        position={[0, trimY, trimZ]}
+        rotation={[pitchRad, 0, 0]}
+        scale={[preset.fitScale, preset.fitScale, preset.fitScale]}
+      >
+        {/* Primary sculpted carbon-alloy cranial shell */}
+        <mesh castShadow receiveShadow scale={[1.16, 1.21, 1.02]} position={[0, 0.02, 0]}>
+          <sphereGeometry args={[1, 56, 36]} />
+          <meshPhysicalMaterial
+            color={preset.shell}
+            metalness={0.74}
+            roughness={0.21}
+            clearcoat={0.85}
+            clearcoatRoughness={0.14}
+          />
+        </mesh>
+
+        {/* Crown aero ridge */}
+        <mesh castShadow position={[0, 0.94, -0.05]} rotation={[-0.18, 0, 0]} scale={[0.22, 0.18, 0.95]}>
+          <boxGeometry args={[1.1, 0.65, 1.4]} />
+          <meshPhysicalMaterial color={preset.shell} metalness={0.82} roughness={0.18} clearcoat={0.8} />
+        </mesh>
+
+        {/* Brow accent light bar */}
+        <mesh position={[0, 0.44, 0.97]} rotation={[0.12, 0, 0]} scale={[0.92, 0.032, 0.12]}>
+          <boxGeometry args={[1.65, 1, 1]} />
+          <meshStandardMaterial
+            color={preset.accent}
+            emissive={preset.accent}
+            emissiveIntensity={preset.glow * 1.15}
+            metalness={0.3}
+            roughness={0.2}
+          />
+        </mesh>
+
+        {/* Curved optical visor shield */}
+        <mesh scale={[1.12, 0.55, 0.2]} position={[0, 0.11, 0.92]}>
+          <sphereGeometry args={[1, 48, 24]} />
+          <meshPhysicalMaterial
+            color={preset.visor}
+            emissive={preset.visor}
+            emissiveIntensity={preset.glow * 0.72}
+            metalness={0.52}
+            roughness={0.13}
+            clearcoat={1}
+            clearcoatRoughness={0.08}
+          />
+        </mesh>
+
+        {/* Recessed dark HUD lyric matrix backing */}
+        <mesh position={[0, 0.12, 1.075]} scale={[0.96, 0.46, 0.1]}>
+          <sphereGeometry args={[1, 40, 20]} />
+          <meshBasicMaterial color="#040812" transparent opacity={0.88} />
+        </mesh>
+
+        {/* Offline 2D CanvasTexture lyric visor banner */}
+        <VisorLabel
+          text={preset.visorText || 'BARS LOADED'}
+          color={preset.accent}
+          position={[0, 0.165, 1.186]}
         />
+
+        {/* Sculpted mandible / jaw guard */}
+        <mesh castShadow position={[0, -0.63, 0.76]} rotation={[0.16, 0, 0]} scale={[0.92, 0.26, 0.44]}>
+          <boxGeometry args={[1.56, 0.78, 0.52]} />
+          <meshPhysicalMaterial color={preset.shell} metalness={0.82} roughness={0.22} clearcoat={0.65} />
+        </mesh>
+
+        {/* Chin telemetry strip */}
+        <mesh position={[0, -0.69, 0.99]} rotation={[0.16, 0, 0]} scale={[0.52, 0.028, 0.06]}>
+          <boxGeometry args={[1.4, 1, 1]} />
+          <meshStandardMaterial
+            color={preset.accent}
+            emissive={preset.accent}
+            emissiveIntensity={preset.glow * 0.9}
+          />
+        </mesh>
+
+        {/* Left & right acoustic ear pods + concentric emitter rings */}
+        {([-1, 1] as const).map((side) => (
+          <group key={side} position={[side * 1.16, -0.08, 0]}>
+            <mesh rotation={[0, 0, Math.PI / 2]} scale={[0.26, 0.13, 0.26]}>
+              <cylinderGeometry args={[1, 0.92, 1, 28]} />
+              <meshPhysicalMaterial color={preset.shell} metalness={0.85} roughness={0.2} clearcoat={0.7} />
+            </mesh>
+            <mesh position={[side * 0.072, 0, 0]} rotation={[0, Math.PI / 2, 0]}>
+              <torusGeometry args={[0.2, 0.024, 12, 32]} />
+              <meshStandardMaterial
+                color={preset.accent}
+                emissive={preset.accent}
+                emissiveIntensity={preset.glow * 1.1}
+              />
+            </mesh>
+          </group>
+        ))}
+
+        {/* Neck collar seal ring */}
+        <mesh scale={[1.18, 0.09, 0.94]} position={[0, -0.99, 0.01]} rotation={[Math.PI / 2, 0, 0]}>
+          <torusGeometry args={[0.78, 0.09, 14, 48]} />
+          <meshStandardMaterial
+            color={preset.accent}
+            emissive={preset.accent}
+            emissiveIntensity={preset.glow * 0.45}
+            metalness={0.6}
+            roughness={0.25}
+          />
+        </mesh>
+      </group>
+    </group>
+  )
+}
+
+function StudioFloorRing({ accent }: { accent: string }) {
+  return (
+    <group position={[0, -1.48, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+      <mesh>
+        <ringGeometry args={[1.35, 1.38, 64]} />
+        <meshBasicMaterial color={accent} transparent opacity={0.28} />
       </mesh>
-      <mesh position={[0, 0.12, 1.07]} scale={[0.95, 0.47, 0.10]}>
-        <sphereGeometry args={[1, 40, 20]} />
-        <meshBasicMaterial color="#050710" transparent opacity={0.86} />
-      </mesh>
-      <VisorLabel text="BARS LOADED" color={preset.accent} position={[0, 0.17, 1.178]} />
-      <mesh position={[0, -0.64, 0.77]} rotation={[0.15, 0, 0]} scale={[0.9, 0.25, 0.42]}>
-        <boxGeometry args={[1.55, 0.76, 0.5]} />
-        <meshStandardMaterial color={preset.shell} metalness={0.8} roughness={0.23} />
-      </mesh>
-      <mesh position={[-1.16, -0.09, 0]} rotation={[0, 0, Math.PI / 2]} scale={[0.24, 0.14, 0.12]}>
-        <cylinderGeometry args={[1, 1, 1, 24]} />
-        <meshStandardMaterial color={preset.accent} emissive={preset.accent} emissiveIntensity={preset.glow} />
-      </mesh>
-      <mesh position={[1.16, -0.09, 0]} rotation={[0, 0, Math.PI / 2]} scale={[0.24, 0.14, 0.12]}>
-        <cylinderGeometry args={[1, 1, 1, 24]} />
-        <meshStandardMaterial color={preset.accent} emissive={preset.accent} emissiveIntensity={preset.glow} />
-      </mesh>
-      <mesh scale={[1.18, 0.08, 0.92]} position={[0, -0.99, 0.01]}>
-        <torusGeometry args={[0.78, 0.08, 12, 48]} />
-        <meshStandardMaterial color={preset.accent} emissive={preset.accent} emissiveIntensity={preset.glow * 0.4} />
+      <mesh>
+        <ringGeometry args={[1.85, 1.865, 64]} />
+        <meshBasicMaterial color="#38bdf8" transparent opacity={0.14} />
       </mesh>
     </group>
   )
@@ -65,35 +225,61 @@ function Helmet({ preset }: { preset: HelmetPreset }) {
 function WebGLUnavailable() {
   return (
     <div className="canvas-fallback" role="alert">
-      <strong>3D preview unavailable</strong>
+      <strong>3D PREVIEW UNAVAILABLE</strong>
       <span>
         WebGL could not start in this browser. Turn on hardware acceleration or use a current Chrome or Edge on a
-        machine with a GPU. The rest of the workspace still works.
+        machine with a GPU. Preset editing, GLB validation, and contract diagnostics remain operational.
       </span>
     </div>
   )
 }
 
-export function HelmetScene({ preset }: { preset: HelmetPreset }) {
-  // Probe once per mount. If WebGL is off, <Canvas> must never be mounted:
-  // its renderer init throws and, without a boundary, blanks the whole app.
+export function HelmetScene({
+  preset,
+  showCalibrationGuide = false,
+  cameraView = 'three-quarter',
+}: HelmetSceneProps) {
   const [webglOk] = useState(() => isWebGLAvailable())
+  const normalized = useMemo(() => normalizePreset(preset), [preset])
+
+  const cameraPosition = useMemo((): [number, number, number] => {
+    if (cameraView === 'front') return [0, 0.06, 5.65]
+    if (cameraView === 'profile') return [5.45, 0.08, 1.45]
+    return [1.05, 0.16, 5.55]
+  }, [cameraView])
+
   if (!webglOk) return <WebGLUnavailable />
   return (
-    // Safety net for anything the probe cannot predict (context creation
-    // failing later, driver errors, a failed render).
     <RenderBoundary
       fallback={<WebGLUnavailable />}
       onError={(error) => console.error('HelmetScene 3D preview failed:', error)}
     >
-      <Canvas dpr={[1, 1.75]} camera={{ position: [0, 0.1, 4.8], fov: 35 }} gl={{ antialias: true }} shadows>
-        <color attach="background" args={['#0b1020']} />
-        <ambientLight intensity={1.5} />
-        <directionalLight position={[3, 4, 5]} intensity={3.2} color="#e2f5ff" />
-        <directionalLight position={[-4, 0, -3]} intensity={2.8} color={preset.accent} />
-        <Helmet preset={preset} />
-        <Sparkles count={24} size={2.2} color={preset.accent} opacity={0.4} speed={0.3} scale={[4, 3, 3]} />
-        <OrbitControls enablePan={false} minDistance={3.4} maxDistance={7.2} autoRotate={false} />
+      <Canvas
+        key={cameraView}
+        dpr={[1, 1.75]}
+        camera={{ position: cameraPosition, fov: 36 }}
+        gl={{ antialias: true }}
+        shadows
+      >
+        <color attach="background" args={['#050c1a']} />
+        <fog attach="fog" args={['#050c1a', 8.5, 16]} />
+        <ambientLight intensity={1.75} color="#d6ebff" />
+        <hemisphereLight args={['#93c5fd', '#0b1e3d', 1.35]} />
+        <directionalLight position={[3.4, 4.6, 5.4]} intensity={3.6} color="#eef7ff" castShadow />
+        <directionalLight position={[-4.4, 1.2, -2.8]} intensity={3.2} color={normalized.accent} />
+        <directionalLight position={[-2.6, 2.2, 3.6]} intensity={1.45} color="#38bdf8" />
+        <directionalLight position={[0, -2.6, 2.8]} intensity={1.05} color="#1d4ed8" />
+        <Helmet preset={normalized} showCalibrationGuide={showCalibrationGuide} />
+        <StudioFloorRing accent={normalized.accent} />
+        <Sparkles
+          count={22}
+          size={2.0}
+          color={normalized.accent}
+          opacity={0.35}
+          speed={0.26}
+          scale={[4.2, 3.1, 3.1]}
+        />
+        <OrbitControls enablePan={false} minDistance={3.2} maxDistance={7.4} autoRotate={false} />
       </Canvas>
     </RenderBoundary>
   )
