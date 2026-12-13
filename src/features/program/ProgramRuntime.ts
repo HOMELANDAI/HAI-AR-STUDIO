@@ -6,8 +6,10 @@ import {
   loadActiveRevision,
   subscribeStudioBus,
 } from '../../domain/revisions'
-import type { PublishedRevision } from '../../domain/revisions'
+import type { PublishedRevision, RevisionAssetSource } from '../../domain/revisions'
 import { BrowserRgbProvider } from '../camera/BrowserRgbProvider'
+import type { ActiveCameraMetadata, CaptureProfileId } from '../camera/BrowserRgbProvider'
+import { EquirectVirtualPtz, isEquirectangular2x1 } from '../camera/equirectRectifier'
 import { usableResult } from '../camera/frameCoherence'
 import type { FrameIdentity } from '../camera/frameCoherence'
 import { drawLabelTexture } from '../helmet/VisorLabel'
@@ -19,7 +21,17 @@ import {
   VIRTUAL_FACE_NEAR_M,
 } from '../tracking/canonicalPose'
 import { PoseSmoother } from '../tracking/poseFilter'
+import { loadVerifiedGlbFromBuffer } from '../vault/glbRuntimeLoader'
+import type { LoadedGlbInstance } from '../vault/glbRuntimeLoader'
+import { loadStoredGlbBytes } from '../vault/localGlbStore'
 import { TimingWindow } from './metrics'
+
+export type ProgramStartOptions = Readonly<{
+  deviceId?: string
+  profile?: CaptureProfileId
+  virtualYawDeg?: number
+  virtualPitchDeg?: number
+}>
 
 export type ProgramReport = {
   state: 'idle' | 'requesting' | 'camera-only' | 'tracking' | 'error'
@@ -27,11 +39,17 @@ export type ProgramReport = {
   revisionId: string
   revisionSha: string
   presetName: string
+  assetClass: 'procedural-schematic' | 'local-validated-glb'
   filterMode: 'raw' | 'one-euro'
+  cameraMeta: ActiveCameraMetadata | null
+  virtualYawDeg: number
+  virtualPitchDeg: number
 }
 
 const MAX_AGE_MS = 250 // Initial prototype policy; validate on target hardware.
 const CAMERA_STALL_MS = 2000
+const RECTIFIED_WIDTH = 1280
+const RECTIFIED_HEIGHT = 720
 
 function cameraErrorMessage(error: unknown): string {
   if (!navigator.mediaDevices?.getUserMedia) {
@@ -44,9 +62,9 @@ function cameraErrorMessage(error: unknown): string {
         return 'Camera access was denied or blocked. Check site permissions before retrying.'
       case 'NotFoundError':
       case 'OverconstrainedError':
-        return 'No compatible camera was found. Connect a camera and retry.'
+        return 'Requested camera or resolution unavailable. Select another device/profile and retry.'
       case 'NotReadableError':
-        return 'Could not read the camera. Close other apps using it and retry.'
+        return 'Could not read the camera. Close other apps (or native K4A host) using it and retry.'
     }
   }
   return 'Could not start the camera. Check the camera connection and retry.'
@@ -88,22 +106,13 @@ async function createTracker() {
 type ProgramHelmetRig = {
   anchor: THREE.Group
   trimGroup: THREE.Group
+  schematicGroup: THREE.Group
+  glbSlot: THREE.Group
   occluder: THREE.Mesh
-  shellMat: THREE.MeshStandardMaterial
-  visorMat: THREE.MeshStandardMaterial
-  accentMat: THREE.MeshStandardMaterial
-  labelMat: THREE.MeshBasicMaterial
-  applyPreset(preset: NormalizedHelmetPreset): void
+  applyPreset(preset: NormalizedHelmetPreset, hasEmbeddedGlbOccluder: boolean): void
   disposeTextures(): void
 }
 
-/**
- * Deliberately schematic geometry in canonical glTF meters (1 unit = 1 m);
- * NOT an approved imported Verse Helmet GLB (ADR-006). Includes a depth-only
- * canonical head ellipsoid occluder (`colorWrite = false`, `renderOrder = -1`)
- * and dynamic attachment trim + offline lyric visor CanvasTexture synchronized
- * to the active published revision (ADR-003, ADR-010).
- */
 function buildProgramHelmetRig(initial: NormalizedHelmetPreset): ProgramHelmetRig {
   const anchor = new THREE.Group()
   anchor.visible = false
@@ -119,6 +128,10 @@ function buildProgramHelmetRig(initial: NormalizedHelmetPreset): ProgramHelmetRi
 
   const trimGroup = new THREE.Group()
   anchor.add(trimGroup)
+
+  const schematicGroup = new THREE.Group()
+  const glbSlot = new THREE.Group()
+  trimGroup.add(schematicGroup, glbSlot)
 
   const shellMat = new THREE.MeshStandardMaterial({
     color: initial.shell,
@@ -143,28 +156,28 @@ function buildProgramHelmetRig(initial: NormalizedHelmetPreset): ProgramHelmetRi
   const shell = new THREE.Mesh(new THREE.SphereGeometry(0.105, 44, 28), shellMat)
   shell.scale.set(1.15, 1.24, 1.02)
   shell.position.set(0, 0.018, -0.034)
-  trimGroup.add(shell)
+  schematicGroup.add(shell)
 
   const jaw = new THREE.Mesh(new THREE.BoxGeometry(0.162, 0.08, 0.054), shellMat)
   jaw.scale.set(0.92, 0.28, 0.46)
   jaw.position.set(0, -0.048, 0.046)
   jaw.rotation.set(0.15, 0, 0)
-  trimGroup.add(jaw)
+  schematicGroup.add(jaw)
 
   const visor = new THREE.Mesh(new THREE.SphereGeometry(1, 36, 20), visorMat)
   visor.scale.set(0.112, 0.048, 0.025)
   visor.position.set(0, 0.025, 0.064)
-  trimGroup.add(visor)
+  schematicGroup.add(visor)
 
   const browBar = new THREE.Mesh(new THREE.BoxGeometry(0.158, 0.006, 0.008), accentMat)
   browBar.position.set(0, 0.058, 0.072)
-  trimGroup.add(browBar)
+  schematicGroup.add(browBar)
 
   for (const side of [-1, 1] as const) {
     const pod = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.024, 0.016, 24), accentMat)
     pod.rotation.set(0, 0, Math.PI / 2)
     pod.position.set(side * 0.121, 0.008, -0.028)
-    trimGroup.add(pod)
+    schematicGroup.add(pod)
   }
 
   let labelTexture = drawLabelTexture(initial.visorText || 'BARS LOADED', initial.accent)
@@ -176,11 +189,11 @@ function buildProgramHelmetRig(initial: NormalizedHelmetPreset): ProgramHelmetRi
   })
   const labelMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.132, 0.0165), labelMat)
   labelMesh.position.set(0, 0.026, 0.092)
-  trimGroup.add(labelMesh)
+  schematicGroup.add(labelMesh)
 
   let lastLabelKey = `${initial.visorText}|${initial.accent}`
 
-  const applyPreset = (preset: NormalizedHelmetPreset) => {
+  const applyPreset = (preset: NormalizedHelmetPreset, hasEmbeddedGlbOccluder: boolean) => {
     shellMat.color.set(preset.shell)
     visorMat.color.set(preset.visor)
     visorMat.emissive.set(preset.visor)
@@ -188,7 +201,7 @@ function buildProgramHelmetRig(initial: NormalizedHelmetPreset): ProgramHelmetRi
     accentMat.color.set(preset.accent)
     accentMat.emissive.set(preset.accent)
     accentMat.emissiveIntensity = preset.glow
-    occluder.visible = preset.occluderEnabled
+    occluder.visible = preset.occluderEnabled && !hasEmbeddedGlbOccluder
 
     trimGroup.position.set(0, preset.offsetY, preset.offsetZ)
     trimGroup.rotation.set(THREE.MathUtils.degToRad(preset.pitchDeg), 0, 0)
@@ -205,16 +218,14 @@ function buildProgramHelmetRig(initial: NormalizedHelmetPreset): ProgramHelmetRi
     }
   }
 
-  applyPreset(initial)
+  applyPreset(initial, false)
 
   return {
     anchor,
     trimGroup,
+    schematicGroup,
+    glbSlot,
     occluder,
-    shellMat,
-    visorMat,
-    accentMat,
-    labelMat,
     applyPreset,
     disposeTextures: () => {
       labelTexture.dispose()
@@ -223,15 +234,26 @@ function buildProgramHelmetRig(initial: NormalizedHelmetPreset): ProgramHelmetRi
 }
 
 /**
- * One consented RGB owner. One mutable snapshot canvas, used synchronously by
- * inference AND plate upload before it can be overwritten. No unbounded queue.
- * Main-thread CPU baseline, optional One-Euro + SLERP SE(3) pose filter, and
- * cross-tab published revision synchronization without biometric persistence.
+ * Single consented RGB owner & opaque WebGL compositor (`/program`).
+ *
+ * - Supports standard 16:9 UVC webcams, Insta360 X4 single-lens 1080p UVC, and
+ *   Insta360 X4 2880x1440 Panoramic 2:1 UVC (rectified to an exact 63° VFOV
+ *   pinhole snapshot via `EquirectVirtualPtz` BEFORE synchronous face inference
+ *   and GPU plate upload so video and pose remain frame-coherent).
+ * - Renders either the procedural schematic or a SHA-256-verified local GLB
+ *   from the offline IndexedDB vault (`ADR-003`, `ADR-011`).
  */
 export class ProgramRuntime {
   private readonly provider: BrowserRgbProvider
   private readonly snapshot = document.createElement('canvas')
-  private readonly ctx = this.snapshot.getContext('2d')
+  private readonly ctx = this.snapshot.getContext('2d', { willReadFrequently: true })
+  private readonly panoStaging = document.createElement('canvas')
+  private readonly panoCtx = this.panoStaging.getContext('2d', { willReadFrequently: true })
+  private readonly virtualPtz = new EquirectVirtualPtz()
+  private rectifiedImageData: ImageData | null = null
+  private virtualYawDeg = 0
+  private virtualPitchDeg = 0
+
   private readonly plateTexture = new THREE.CanvasTexture(this.snapshot)
   private readonly plate = new THREE.Scene()
   private readonly plateCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 10)
@@ -244,6 +266,8 @@ export class ProgramRuntime {
   )
   private activeRevision: PublishedRevision = loadActiveRevision()
   private readonly rig = buildProgramHelmetRig(this.activeRevision.preset)
+  private activeGlb: LoadedGlbInstance | null = null
+  private glbLoadToken = 0
   private readonly smoother = new PoseSmoother()
   private readonly unsubscribeBus: () => void
   private gl: THREE.WebGLRenderer | null = null
@@ -293,11 +317,17 @@ export class ProgramRuntime {
     this.world.add(light, this.rig.anchor)
     canvas.addEventListener('webglcontextlost', this.onContextLost)
 
+    void this.syncRevisionAsset(this.activeRevision.assetSource)
+
     this.unsubscribeBus = subscribeStudioBus((msg) => {
       if (msg.type === 'revision-activated') {
         const prevFilter = this.activeRevision.preset.filterMode
         this.activeRevision = msg.revision
-        this.rig.applyPreset(msg.revision.preset)
+        this.rig.applyPreset(
+          msg.revision.preset,
+          this.activeGlb?.hasEmbeddedOccluder ?? false,
+        )
+        void this.syncRevisionAsset(msg.revision.assetSource)
         if (prevFilter !== msg.revision.preset.filterMode) {
           this.smoother.reset()
         }
@@ -305,6 +335,66 @@ export class ProgramRuntime {
       }
     })
     this.emit('idle', 'Camera off.', true)
+  }
+
+  setVirtualAim(yawDeg: number, pitchDeg: number): void {
+    this.virtualYawDeg = Math.max(-180, Math.min(180, yawDeg))
+    this.virtualPitchDeg = Math.max(-75, Math.min(75, pitchDeg))
+    this.emit(this.currentState, this.currentDetail, true)
+  }
+
+  nudgeVirtualAim(deltaYawDeg: number, deltaPitchDeg: number): void {
+    this.setVirtualAim(this.virtualYawDeg + deltaYawDeg, this.virtualPitchDeg + deltaPitchDeg)
+  }
+
+  private async syncRevisionAsset(source: RevisionAssetSource | undefined): Promise<void> {
+    const token = ++this.glbLoadToken
+    if (!source || source.kind !== 'local-glb') {
+      this.clearActiveGlb()
+      this.rig.schematicGroup.visible = true
+      this.rig.applyPreset(this.activeRevision.preset, false)
+      return
+    }
+    if (this.activeGlb && this.activeGlb.sha256 === source.glbSha256) {
+      this.rig.schematicGroup.visible = false
+      this.rig.applyPreset(this.activeRevision.preset, this.activeGlb.hasEmbeddedOccluder)
+      return
+    }
+
+    try {
+      const bytes = await loadStoredGlbBytes(source.glbSha256)
+      if (token !== this.glbLoadToken || this.disposed) return
+      if (!bytes) {
+        this.clearActiveGlb()
+        this.rig.schematicGroup.visible = true
+        this.emit(this.currentState, 'Pinned GLB missing from local vault; showing schematic fallback.', true)
+        return
+      }
+      const instance = await loadVerifiedGlbFromBuffer(bytes, source.glbSha256)
+      if (token !== this.glbLoadToken || this.disposed) {
+        instance.dispose()
+        return
+      }
+      this.clearActiveGlb()
+      this.activeGlb = instance
+      this.rig.glbSlot.add(instance.scene)
+      this.rig.schematicGroup.visible = false
+      this.rig.applyPreset(this.activeRevision.preset, instance.hasEmbeddedOccluder)
+      this.emit(this.currentState, this.currentDetail, true)
+    } catch {
+      if (token !== this.glbLoadToken || this.disposed) return
+      this.clearActiveGlb()
+      this.rig.schematicGroup.visible = true
+      this.rig.applyPreset(this.activeRevision.preset, false)
+      this.emit(this.currentState, 'GLB integrity verification failed; showing schematic fallback.', true)
+    }
+  }
+
+  private clearActiveGlb(): void {
+    if (!this.activeGlb) return
+    this.rig.glbSlot.remove(this.activeGlb.scene)
+    this.activeGlb.dispose()
+    this.activeGlb = null
   }
 
   private onContextLost = (event: Event) => {
@@ -317,16 +407,20 @@ export class ProgramRuntime {
     this.currentState = state
     this.currentDetail = detail
     const rev = this.activeRevision
-    const key = `${state}|${detail}|${rev.revisionId}`
+    const camMeta = this.provider.getActiveMetadata()
+    const key = `${state}|${detail}|${rev.revisionId}|${this.virtualYawDeg}|${this.virtualPitchDeg}|${camMeta?.deviceId ?? ''}`
     if (this.disposed || (!force && key === this.lastStatus)) return
     this.lastStatus = key
     const i = this.inferenceTiming.summary()
     const r = this.renderTiming.summary()
-    const metric = this.samples
-      ? ` | Samples ${this.samples} / valid poses ${this.validPoses} | Inference p95 ${
-          i.p95?.toFixed(1) ?? 'n/a'
-        } ms | Render submit p95 ${r.p95?.toFixed(1) ?? 'n/a'} ms`
+    const ptzNote = camMeta?.isPanoramic2x1
+      ? ` | X4 2:1 Virtual-PTZ (63° VFOV, yaw ${this.virtualYawDeg}°, pitch ${this.virtualPitchDeg}°)`
       : ''
+    const metric = this.samples
+      ? ` | Samples ${this.samples} / valid poses ${this.validPoses} | Inf p95 ${
+          i.p95?.toFixed(1) ?? 'n/a'
+        } ms | Render p95 ${r.p95?.toFixed(1) ?? 'n/a'} ms${ptzNote}`
+      : ptzNote
 
     this.report({
       state,
@@ -334,7 +428,11 @@ export class ProgramRuntime {
       revisionId: rev.revisionId,
       revisionSha: rev.sha256.slice(0, 12),
       presetName: rev.preset.name,
+      assetClass: this.activeGlb ? 'local-validated-glb' : 'procedural-schematic',
       filterMode: rev.preset.filterMode,
+      cameraMeta: camMeta,
+      virtualYawDeg: this.virtualYawDeg,
+      virtualPitchDeg: this.virtualPitchDeg,
     })
 
     broadcastProgramTelemetry({
@@ -347,17 +445,23 @@ export class ProgramRuntime {
       renderP50Ms: r.p50,
       renderP95Ms: r.p95,
       activeRevisionId: rev.revisionId,
+      assetClass: this.activeGlb ? 'local-validated-glb' : 'procedural-schematic',
+      cameraHardwareKind: camMeta?.hardwareKind,
+      cameraResolution: camMeta ? `${camMeta.width}x${camMeta.height}` : undefined,
       filterMode: rev.preset.filterMode,
       updatedAtMs: Date.now(),
     })
   }
 
-  async start() {
+  async start(options: ProgramStartOptions = {}) {
     if (this.running || this.disposed) return
     if (this.contextLost) {
       this.emit('error', 'WebGL context lost. Reload the renderer.')
       return
     }
+    if (typeof options.virtualYawDeg === 'number') this.virtualYawDeg = options.virtualYawDeg
+    if (typeof options.virtualPitchDeg === 'number') this.virtualPitchDeg = options.virtualPitchDeg
+
     const generation = ++this.generation
     this.running = true
     this.smoother.reset()
@@ -378,8 +482,12 @@ export class ProgramRuntime {
     }
 
     try {
-      const opened = await this.provider.open(() => {
-        if (generation === this.generation) this.fail('Camera disconnected.')
+      const opened = await this.provider.open({
+        deviceId: options.deviceId,
+        profile: options.profile,
+        onEnded: () => {
+          if (generation === this.generation) this.fail('Camera disconnected.')
+        },
       })
       if (!opened || generation !== this.generation) return
     } catch (error) {
@@ -389,7 +497,7 @@ export class ProgramRuntime {
 
     try {
       this.lastFrameMs = performance.now()
-      this.emit('camera-only', 'Camera active; preparing face model.')
+      this.emit('camera-only', 'Camera active; preparing face model.', true)
       this.schedule(generation)
       this.watchdog = window.setInterval(() => {
         if (generation === this.generation && performance.now() - this.lastFrameMs > CAMERA_STALL_MS) {
@@ -403,10 +511,14 @@ export class ProgramRuntime {
           return
         }
         this.tracker = tracker
-        this.emit('camera-only', 'Model ready; waiting for a valid face.')
+        this.emit('camera-only', 'Model ready; waiting for a valid face.', true)
       } catch {
         if (generation === this.generation) {
-          this.emit('camera-only', 'Tracking unavailable; camera-only output. Run npm run setup:vision.')
+          this.emit(
+            'camera-only',
+            'Tracking unavailable; camera-only output. Run npm run setup:vision.',
+            true,
+          )
         }
       }
     } catch {
@@ -424,6 +536,50 @@ export class ProgramRuntime {
       : requestAnimationFrame(() => this.tick(generation))
   }
 
+  private acquirePlateSnapshot(
+    source: HTMLVideoElement,
+    inW: number,
+    inH: number,
+  ): { plateW: number; plateH: number } {
+    if (!this.ctx) return { plateW: inW, plateH: inH }
+
+    // Insta360 X4 Panoramic 2:1 (e.g. 2880x1440) -> rectify 63° VFOV 16:9 pinhole view first!
+    if (isEquirectangular2x1(inW, inH) && this.panoCtx) {
+      if (this.panoStaging.width !== inW || this.panoStaging.height !== inH) {
+        this.panoStaging.width = inW
+        this.panoStaging.height = inH
+      }
+      if (this.snapshot.width !== RECTIFIED_WIDTH || this.snapshot.height !== RECTIFIED_HEIGHT) {
+        this.plateTexture.dispose()
+        this.snapshot.width = RECTIFIED_WIDTH
+        this.snapshot.height = RECTIFIED_HEIGHT
+        this.rectifiedImageData = null
+      }
+      this.panoCtx.drawImage(source, 0, 0, inW, inH)
+      const srcImg = this.panoCtx.getImageData(0, 0, inW, inH)
+      this.rectifiedImageData ??= this.ctx.createImageData(RECTIFIED_WIDTH, RECTIFIED_HEIGHT)
+      this.virtualPtz.rectifyRgba(srcImg.data, this.rectifiedImageData.data, {
+        srcWidth: inW,
+        srcHeight: inH,
+        outWidth: RECTIFIED_WIDTH,
+        outHeight: RECTIFIED_HEIGHT,
+        vFovDeg: VIRTUAL_FACE_FOV_DEG,
+        yawDeg: this.virtualYawDeg,
+        pitchDeg: this.virtualPitchDeg,
+      })
+      this.ctx.putImageData(this.rectifiedImageData, 0, 0)
+      return { plateW: RECTIFIED_WIDTH, plateH: RECTIFIED_HEIGHT }
+    }
+
+    if (this.snapshot.width !== inW || this.snapshot.height !== inH) {
+      this.plateTexture.dispose()
+      this.snapshot.width = inW
+      this.snapshot.height = inH
+    }
+    this.ctx.drawImage(source, 0, 0, inW, inH)
+    return { plateW: inW, plateH: inH }
+  }
+
   private tick(generation: number) {
     if (generation !== this.generation || !this.running) return
     try {
@@ -432,18 +588,17 @@ export class ProgramRuntime {
       if (frame && this.ctx) {
         this.lastFrameMs = now
         this.samples++
-        if (this.snapshot.width !== frame.width || this.snapshot.height !== frame.height) {
-          this.plateTexture.dispose()
-          this.snapshot.width = frame.width
-          this.snapshot.height = frame.height
-        }
-        this.ctx.drawImage(frame.source, 0, 0, frame.width, frame.height)
+        const { plateW, plateH } = this.acquirePlateSnapshot(
+          frame.source,
+          frame.width,
+          frame.height,
+        )
         const identity: FrameIdentity = {
           generation,
           sequence: frame.sequence,
           sampledAtMs: now,
-          width: frame.width,
-          height: frame.height,
+          width: plateW,
+          height: plateH,
         }
         let pose = null
         if (this.tracker) {
@@ -468,7 +623,11 @@ export class ProgramRuntime {
                 : coherent
             this.emit(
               pose ? 'tracking' : 'camera-only',
-              pose ? 'Experimental face attachment.' : 'No valid fresh face; camera only.',
+              pose
+                ? this.activeGlb
+                  ? 'Verified local GLB face attachment.'
+                  : 'Experimental schematic face attachment.'
+                : 'No valid fresh face; camera only.',
             )
           } catch {
             try {
@@ -489,7 +648,7 @@ export class ProgramRuntime {
         }
         this.plateTexture.needsUpdate = true
         const renderStart = performance.now()
-        this.draw(frame.width, frame.height)
+        this.draw(plateW, plateH)
         this.renderTiming.add(performance.now() - renderStart)
         if (now - this.lastMetricAt >= 1000) {
           this.lastMetricAt = now
@@ -561,6 +720,9 @@ export class ProgramRuntime {
     }
     this.snapshot.width = 1
     this.snapshot.height = 1
+    this.panoStaging.width = 1
+    this.panoStaging.height = 1
+    this.rectifiedImageData = null
     this.plateTexture.dispose()
     this.inferenceTiming.clear()
     this.renderTiming.clear()
@@ -573,8 +735,10 @@ export class ProgramRuntime {
   dispose() {
     if (this.disposed) return
     this.disposed = true
+    ++this.glbLoadToken
     this.unsubscribeBus()
     this.stop()
+    this.clearActiveGlb()
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost)
     this.rig.disposeTextures()
     for (const scene of [this.plate, this.world]) {

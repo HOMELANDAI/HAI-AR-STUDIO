@@ -18,7 +18,14 @@ import {
   subscribeStudioBus,
   TELEMETRY_TTL_MS,
 } from './domain/revisions'
-import type { ProgramTelemetryPacket, PublishedRevision } from './domain/revisions'
+import type {
+  ProgramTelemetryPacket,
+  PublishedRevision,
+  RevisionAssetSource,
+} from './domain/revisions'
+import { CAPTURE_PROFILES } from './features/camera/BrowserRgbProvider'
+import type { CaptureProfileId } from './features/camera/BrowserRgbProvider'
+import { equirectUvForRectilinearPixel } from './features/camera/equirectRectifier'
 import { HelmetScene } from './features/helmet/HelmetScene'
 import {
   EVIDENCE_LABELS,
@@ -44,8 +51,9 @@ import {
   VIRTUAL_FACE_FOV_DEG,
 } from './features/tracking/canonicalPose'
 import { PoseSmoother } from './features/tracking/poseFilter'
-import { inspectGlbBuffer } from './features/vault/glbInspector'
 import type { GlbInspectionReport } from './features/vault/glbInspector'
+import { listStoredGlbs, storeValidatedGlb } from './features/vault/localGlbStore'
+import type { StoredGlbRecord } from './features/vault/localGlbStore'
 
 type Tab = 'vault' | 'customize' | 'spatial' | 'production' | 'knowledge'
 type CameraView = 'three-quarter' | 'front' | 'profile'
@@ -76,28 +84,32 @@ export default function App() {
     const draft = loadDraft()
     return draft && draft.id in PRESETS ? (draft.id as PresetId) : 'verse'
   })
+  const [draftAssetSource, setDraftAssetSource] = useState<RevisionAssetSource>(
+    () => loadActiveRevision().assetSource ?? { kind: 'procedural-schematic' },
+  )
   const [tab, setTab] = useState<Tab>('vault')
   const [notice, setNotice] = useState('')
   const [cameraView, setCameraView] = useState<CameraView>('three-quarter')
   const [showCalibrationGuide, setShowCalibrationGuide] = useState(false)
 
-  // Published Revision Vault state (ADR-003, MA-08)
+  // Published Revision Vault & Local IndexedDB GLB Store state (ADR-003, MA-08, ADR-011)
   const [revisions, setRevisions] = useState<PublishedRevision[]>(() => loadPublishedRevisions())
   const [pinnedRevision, setPinnedRevision] = useState<PublishedRevision>(() => loadActiveRevision())
+  const [storedGlbs, setStoredGlbs] = useState<StoredGlbRecord[]>([])
+  const [glbReport, setGlbReport] = useState<GlbInspectionReport | null>(null)
 
   // Cross-tab observed /program telemetry (never fabricated; expires if stale > 3.5s)
   const [programTelemetry, setProgramTelemetry] = useState<ProgramTelemetryPacket | null>(null)
   const [clockNow, setClockNow] = useState(() => Date.now())
 
-  // Offline .glb binary inspector state
-  const [glbReport, setGlbReport] = useState<GlbInspectionReport | null>(null)
-
-  // Spatial & Tracking Lab interactive fixture controls (SC-01..09, ADR-008)
+  // Spatial, Insta360 X4 & Kinect Lab interactive fixture controls (SC-01..09, ADR-008, ADR-011)
   const [simYaw, setSimYaw] = useState(14)
   const [simPitch, setSimPitch] = useState(-6)
   const [simRoll, setSimRoll] = useState(4)
   const [simDistanceCm, setSimDistanceCm] = useState(-58)
   const [simViewportPreset, setSimViewportPreset] = useState<'1080p-landscape' | '1080p-portrait'>('1080p-landscape')
+  const [simX4Yaw, setSimX4Yaw] = useState(0)
+  const [simX4Pitch, setSimX4Pitch] = useState(0)
   const smootherRef = useRef(new PoseSmoother())
 
   // Local OBS Readback & Ed25519 QR Contract Verifier state (isolated local state machine)
@@ -117,11 +129,17 @@ export default function App() {
 
   const normalizedDraft = useMemo(() => normalizePreset(preset), [preset])
   const isDraftMatchingPinned = useMemo(
-    () => canonicalPresetJson(normalizedDraft) === canonicalPresetJson(pinnedRevision.preset),
-    [normalizedDraft, pinnedRevision],
+    () =>
+      canonicalPresetJson(normalizedDraft, draftAssetSource) ===
+      canonicalPresetJson(
+        pinnedRevision.preset,
+        pinnedRevision.assetSource ?? { kind: 'procedural-schematic' },
+      ),
+    [normalizedDraft, draftAssetSource, pinnedRevision],
   )
 
   useEffect(() => {
+    void listStoredGlbs().then(setStoredGlbs)
     const unsub = subscribeStudioBus((msg) => {
       if (msg.type === 'revision-activated') {
         setPinnedRevision(msg.revision)
@@ -146,7 +164,8 @@ export default function App() {
   const selectPreset = (id: PresetId) => {
     setActivePresetId(id)
     setPreset({ ...PRESETS[id] })
-    setNotice(`Loaded "${PRESETS[id].name}" into Studio draft preview. Active /program revision unchanged.`)
+    setDraftAssetSource({ kind: 'procedural-schematic' })
+    setNotice(`Loaded schematic "${PRESETS[id].name}" into Studio draft. Active /program revision unchanged.`)
   }
 
   const updateDraft = (values: Partial<HelmetPreset>) => {
@@ -163,7 +182,7 @@ export default function App() {
   }
 
   const handlePublishRevision = async () => {
-    const result = await publishPresetRevision(normalizedDraft)
+    const result = await publishPresetRevision(normalizedDraft, new Date(), draftAssetSource)
     if (!result.ok) {
       setNotice('Revision publish rejected: draft failed preset schema validation.')
       return
@@ -172,7 +191,7 @@ export default function App() {
     setPinnedRevision(result.revision)
     setRevisions(loadPublishedRevisions())
     setNotice(
-      `Published & pinned immutable revision ${result.revision.revisionId} (SHA-256 ${result.revision.sha256.slice(0, 12)}...).`,
+      `Published & pinned ${result.revision.assetClass} revision ${result.revision.revisionId} (SHA-256 ${result.revision.sha256.slice(0, 12)}...).`,
     )
   }
 
@@ -180,6 +199,8 @@ export default function App() {
     const activated = activatePublishedRevision(revisionId)
     if (activated) {
       setPinnedRevision(activated)
+      setDraftAssetSource(activated.assetSource ?? { kind: 'procedural-schematic' })
+      setPreset({ ...activated.preset })
       setNotice(`Pinned revision ${activated.revisionId} for /program output.`)
     }
   }
@@ -187,6 +208,7 @@ export default function App() {
   const handleResetDraft = () => {
     clearDraft()
     setPreset({ ...PRESETS[activePresetId] })
+    setDraftAssetSource({ kind: 'procedural-schematic' })
     setNotice('Local draft cleared and restored to schematic baseline.')
   }
 
@@ -194,17 +216,29 @@ export default function App() {
     const file = event.target.files?.[0]
     if (!file) return
     const buffer = await file.arrayBuffer()
-    const report = await inspectGlbBuffer(file.name, buffer)
-    setGlbReport(report)
-    setNotice(
-      report.validBinary
-        ? `Inspected ${file.name} offline (${report.estimatedTriangles.toLocaleString()} tris, SHA-256 ${report.sha256.slice(0, 10)}...).`
-        : `GLB validation failed for ${file.name}: ${report.errors[0] ?? 'binary format error'}.`,
-    )
+    const stored = await storeValidatedGlb(file.name, buffer)
+    setGlbReport(stored.report)
+    if (stored.ok && stored.record) {
+      const updatedList = await listStoredGlbs()
+      setStoredGlbs(updatedList)
+      setDraftAssetSource({
+        kind: 'local-glb',
+        glbSha256: stored.record.sha256,
+        fileName: stored.record.fileName,
+        byteLength: stored.record.byteLength,
+      })
+      setNotice(
+        `Validated & stored ${file.name} in offline IndexedDB vault (SHA-256 ${stored.record.sha256.slice(0, 12)}...). Attached to 3D draft preview.`,
+      )
+    } else {
+      setNotice(
+        `GLB validation failed for ${file.name}: ${stored.report.errors[0] ?? 'binary format error'}.`,
+      )
+    }
     event.target.value = ''
   }
 
-  // Live canonicalPoseMeters evaluation for the Spatial & Tracking Lab
+  // Live canonicalPoseMeters + Insta360 X4 Virtual-PTZ UV evaluation
   const spatialFixture = useMemo(() => {
     const rawCm = buildSyntheticMediaPipeCmMatrix(simYaw, simPitch, simRoll, 3.5, -2.0, simDistanceCm)
     const canonicalM = canonicalPoseMeters(rawCm)
@@ -215,10 +249,18 @@ export default function App() {
         ? { outW: 1920, outH: 1080 }
         : { outW: 1080, outH: 1920 }
     const viewport = containedViewport(outDims.outW, outDims.outH, 1280, 720)
-    return { canonicalM, smoothedM, viewport, outDims }
-  }, [simYaw, simPitch, simRoll, simDistanceCm, simViewportPreset])
+    const x4CenterUv = equirectUvForRectilinearPixel(
+      639.5,
+      359.5,
+      1280,
+      720,
+      VIRTUAL_FACE_FOV_DEG,
+      simX4Yaw,
+      simX4Pitch,
+    )
+    return { canonicalM, smoothedM, viewport, outDims, x4CenterUv }
+  }, [simYaw, simPitch, simRoll, simDistanceCm, simViewportPreset, simX4Yaw, simX4Pitch])
 
-  // Local OBS Readback State Machine simulation handlers
   const stepObsScenario = (
     action:
       | 'start-both'
@@ -320,7 +362,6 @@ export default function App() {
     }
   }
 
-  // Local WebCrypto Ed25519 QR Contract Verifier handlers
   const handleMintQr = async () => {
     qrKeyPairRef.current ??= await generateEphemeralEd25519KeyPair()
     const nonceBytes = crypto.getRandomValues(new Uint8Array(12))
@@ -392,7 +433,7 @@ export default function App() {
             >
               <span className="nav-icon" aria-hidden="true">◇</span>
               <span className="nav-text">Asset Vault</span>
-              <span className="nav-badge">{Object.keys(PRESETS).length}</span>
+              <span className="nav-badge">{Object.keys(PRESETS).length + storedGlbs.length}</span>
             </button>
             <button
               id="nav-tab-customize"
@@ -408,7 +449,7 @@ export default function App() {
               onClick={() => setTab('spatial')}
             >
               <span className="nav-icon" aria-hidden="true">⊹</span>
-              <span className="nav-text">Spatial &amp; Tracking</span>
+              <span className="nav-text">Spatial &amp; Cameras</span>
             </button>
             <button
               id="nav-tab-production"
@@ -446,7 +487,7 @@ export default function App() {
             ? `/program active (${liveProgram.state})`
             : 'Offline Studio Workspace'}
           <small>
-            v0.2-m1-candidate • OBS &amp; Kinect uncertified until Windows 11 hardware gate
+            Azure Kinect DK + Insta360 X4 architecture ready • Windows 11 hardware gate pending
           </small>
         </div>
       </aside>
@@ -454,7 +495,7 @@ export default function App() {
       <main className="main">
         <header className="topbar">
           <div>
-            <span className="eyebrow">HOMELANDAI / SPATIAL PERFORMANCE SYSTEMS</span>
+            <span className="eyebrow">HOMELANDAI / AZURE KINECT DK &amp; INSTA360 X4 PIPELINE</span>
             <h1>AR Production &amp; Calibration Studio</h1>
           </div>
           <div className="topbar-chips">
@@ -468,8 +509,8 @@ export default function App() {
         </header>
 
         <div className="workspace">
-          {/* Center 3D Schematic & Spatial Fit Stage */}
-          <section className="stage-panel carbon-surface" aria-label="3D helmet schematic viewport">
+          {/* Center 3D Schematic / Verified GLB & Spatial Fit Stage */}
+          <section className="stage-panel carbon-surface" aria-label="3D helmet viewport">
             <div className="stage-meta">
               <span>
                 VIEWPORT <b>/ 01</b> · THREE.JS 0.182
@@ -504,20 +545,27 @@ export default function App() {
                   {showCalibrationGuide ? 'HEAD GUIDE: ON' : 'HEAD GUIDE: OFF'}
                 </button>
               </div>
-              <span className="stage-pill">PROCEDURAL SCHEMATIC</span>
+              <span className="stage-pill">
+                {draftAssetSource.kind === 'local-glb'
+                  ? 'LOCAL VALIDATED GLB'
+                  : 'PROCEDURAL SCHEMATIC'}
+              </span>
             </div>
 
             <div className="viewport">
               <HelmetScene
                 preset={normalizedDraft}
+                assetSource={draftAssetSource}
                 cameraView={cameraView}
                 showCalibrationGuide={showCalibrationGuide}
               />
               <div className="viewport-hud" aria-hidden="true">
                 <div className="hud-row">
                   <span className="hud-tag">
-                    CUE: {normalizedDraft.visorText || 'BARS LOADED'} · FIT{' '}
-                    {normalizedDraft.fitScale.toFixed(2)}x
+                    {draftAssetSource.kind === 'local-glb'
+                      ? `GLB: ${draftAssetSource.fileName} (${draftAssetSource.glbSha256.slice(0, 8)})`
+                      : `CUE: ${normalizedDraft.visorText || 'BARS LOADED'}`}{' '}
+                    · FIT {normalizedDraft.fitScale.toFixed(2)}x
                   </span>
                   <span className="hud-tag">
                     OCCLUDER: {normalizedDraft.occluderEnabled ? 'DEPTH-ONLY' : 'OFF'} · FILTER:{' '}
@@ -536,10 +584,14 @@ export default function App() {
 
             <div className="stage-bottom">
               <div>
-                <strong>{normalizedDraft.name}</strong>
+                <strong>
+                  {draftAssetSource.kind === 'local-glb'
+                    ? `${normalizedDraft.name} (${draftAssetSource.fileName})`
+                    : normalizedDraft.name}
+                </strong>
                 <p>
-                  Drag to orbit • Scroll to zoom • Studio route does not open webcam (single camera owner on{' '}
-                  <code>/program</code>)
+                  Drag to orbit • Scroll to zoom • Single camera owner runs on <code>/program</code> (Webcam /
+                  Insta360 X4 UVC)
                 </p>
               </div>
               <div className="stage-telemetry">
@@ -553,77 +605,19 @@ export default function App() {
             {tab === 'vault' && (
               <>
                 <div className="panel-heading">
-                  <span className="eyebrow">ASSET VAULT · ADR-003 &amp; ADR-006</span>
-                  <h2>Schematics &amp; Revision Vault</h2>
+                  <span className="eyebrow">ASSET VAULT · ADR-003, ADR-006 &amp; ADR-011</span>
+                  <h2>Schematics &amp; Local GLB Vault</h2>
                   <p>
-                    Load an original HOMELANDAI procedural colorway into your local draft, manage immutable
-                    SHA-256 revisions for <code>/program</code>, or inspect a local <code>.glb</code> binary.
+                    Select a procedural schematic or import an owner-authored meter-scale <code>.glb</code>{' '}
+                    into the offline IndexedDB vault for live 3D attachment and <code>/program</code> pinning.
                   </p>
                 </div>
 
-                <div className="preset-list">
-                  {(Object.keys(PRESETS) as PresetId[]).map((id) => {
-                    const item = PRESETS[id]
-                    return (
-                      <button
-                        id={`preset-card-${id}`}
-                        key={id}
-                        className={activePresetId === id ? 'preset-card selected' : 'preset-card'}
-                        onClick={() => selectPreset(id)}
-                      >
-                        <span className="preset-swatch-group" aria-hidden="true">
-                          <span className="preset-swatch-main" style={{ background: item.shell }} />
-                          <span className="preset-swatch-sub" style={{ background: item.visor }} />
-                          <span className="preset-swatch-sub" style={{ background: item.accent }} />
-                        </span>
-                        <span className="preset-card-body">
-                          <span className="preset-card-title">
-                            <strong>{item.name}</strong>
-                            <span className="preset-cue-tag">{item.visorText}</span>
-                          </span>
-                          <small>{item.description}</small>
-                        </span>
-                      </button>
-                    )
-                  })}
-                </div>
-
-                <div className="sub-heading">PUBLISHED IMMUTABLE REVISIONS (/PROGRAM)</div>
-                <div className="revision-list">
-                  {revisions.slice(0, 5).map((rev) => {
-                    const isPinned = rev.revisionId === pinnedRevision.revisionId
-                    return (
-                      <div
-                        key={rev.revisionId}
-                        className={isPinned ? 'revision-row active' : 'revision-row'}
-                      >
-                        <div className="revision-meta">
-                          <strong>
-                            {rev.revisionId} {isPinned ? '· PINNED' : ''}
-                          </strong>
-                          <small>
-                            {rev.preset.name} · SHA {rev.sha256.slice(0, 14)}
-                          </small>
-                        </div>
-                        {!isPinned && (
-                          <button
-                            className="small-btn"
-                            onClick={() => handleActivateExistingRevision(rev.revisionId)}
-                          >
-                            Pin Active
-                          </button>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-
-                <div className="sub-heading">OFFLINE GLB BINARY INSPECTOR (F-06 / R-E1)</div>
                 <div className="glb-box">
                   <div className="glb-box-header">
-                    <span>Validate local glTF 2.0 container &amp; meter bounds</span>
+                    <span>Import &amp; validate glTF 2.0 (.glb) into offline vault</span>
                     <label className="file-btn" htmlFor="input-glb-inspector">
-                      Inspect .glb
+                      Import .glb
                       <input
                         id="input-glb-inspector"
                         type="file"
@@ -634,11 +628,56 @@ export default function App() {
                       />
                     </label>
                   </div>
+                  {storedGlbs.length > 0 && (
+                    <div className="revision-list">
+                      {storedGlbs.map((g) => {
+                        const attached =
+                          draftAssetSource.kind === 'local-glb' &&
+                          draftAssetSource.glbSha256 === g.sha256
+                        return (
+                          <div
+                            key={g.sha256}
+                            className={attached ? 'revision-row active' : 'revision-row'}
+                          >
+                            <div className="revision-meta">
+                              <strong>
+                                {g.fileName} {attached ? '· IN STAGE' : ''}
+                              </strong>
+                              <small>
+                                {g.report.estimatedTriangles.toLocaleString()} tris · SHA{' '}
+                                {g.sha256.slice(0, 12)}
+                              </small>
+                            </div>
+                            <button
+                              className="small-btn"
+                              onClick={() => {
+                                if (attached) {
+                                  setDraftAssetSource({ kind: 'procedural-schematic' })
+                                  setNotice('Reverted Studio stage to procedural schematic.')
+                                } else {
+                                  setDraftAssetSource({
+                                    kind: 'local-glb',
+                                    glbSha256: g.sha256,
+                                    fileName: g.fileName,
+                                    byteLength: g.byteLength,
+                                  })
+                                  setGlbReport(g.report)
+                                  setNotice(`Attached verified local GLB ${g.fileName} to Studio stage.`)
+                                }
+                              }}
+                            >
+                              {attached ? 'Use Schematic' : 'Attach GLB'}
+                            </button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
                   {glbReport && (
                     <div className="glb-report">
                       <div className="kv-grid">
                         <div className="kv-cell">
-                          <span>File / Status</span>
+                          <span>Binary Status</span>
                           <strong>
                             {glbReport.validBinary ? 'VALID GLB 2.0' : 'INVALID'} · {glbReport.fileName}
                           </strong>
@@ -680,9 +719,65 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="hint">
-                  Concept presets above are procedural Three.js schematics (ADR-006). Approved HOMELANDAI
-                  Glowhouse GLB derivatives require owner import and three-performer fit sign-off (Gate G4).
+                <div className="sub-heading">PROCEDURAL SCHEMATIC PRESETS (PROTOTYPES)</div>
+                <div className="preset-list">
+                  {(Object.keys(PRESETS) as PresetId[]).map((id) => {
+                    const item = PRESETS[id]
+                    const isSelected =
+                      activePresetId === id && draftAssetSource.kind === 'procedural-schematic'
+                    return (
+                      <button
+                        id={`preset-card-${id}`}
+                        key={id}
+                        className={isSelected ? 'preset-card selected' : 'preset-card'}
+                        onClick={() => selectPreset(id)}
+                      >
+                        <span className="preset-swatch-group" aria-hidden="true">
+                          <span className="preset-swatch-main" style={{ background: item.shell }} />
+                          <span className="preset-swatch-sub" style={{ background: item.visor }} />
+                          <span className="preset-swatch-sub" style={{ background: item.accent }} />
+                        </span>
+                        <span className="preset-card-body">
+                          <span className="preset-card-title">
+                            <strong>{item.name}</strong>
+                            <span className="preset-cue-tag">{item.visorText}</span>
+                          </span>
+                          <small>{item.description}</small>
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+
+                <div className="sub-heading">PUBLISHED IMMUTABLE REVISIONS (/PROGRAM)</div>
+                <div className="revision-list">
+                  {revisions.slice(0, 5).map((rev) => {
+                    const isPinned = rev.revisionId === pinnedRevision.revisionId
+                    return (
+                      <div
+                        key={rev.revisionId}
+                        className={isPinned ? 'revision-row active' : 'revision-row'}
+                      >
+                        <div className="revision-meta">
+                          <strong>
+                            {rev.revisionId} {isPinned ? '· PINNED' : ''}
+                          </strong>
+                          <small>
+                            {rev.assetClass === 'local-validated-glb' ? 'LOCAL GLB' : 'SCHEMATIC'} ·{' '}
+                            {rev.preset.name} · SHA {rev.sha256.slice(0, 10)}
+                          </small>
+                        </div>
+                        {!isPinned && (
+                          <button
+                            className="small-btn"
+                            onClick={() => handleActivateExistingRevision(rev.revisionId)}
+                          >
+                            Pin Active
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
               </>
             )}
@@ -694,7 +789,8 @@ export default function App() {
                   <h2>Helmet &amp; Spatial Fit Controls</h2>
                   <p>
                     Edit materials, offline lyric visor text, depth occlusion, and metric head attachment trim.
-                    Publish an immutable revision to push changes to <code>/program</code>.
+                    Publish an immutable revision to push changes (schematic or local GLB) to{' '}
+                    <code>/program</code>.
                   </p>
                 </div>
 
@@ -873,19 +969,88 @@ export default function App() {
             {tab === 'spatial' && (
               <>
                 <div className="panel-heading">
-                  <span className="eyebrow">SPATIAL CALIBRATION LAB · SC-01..09</span>
-                  <h2>Canonical 4×4 Matrix &amp; Viewport Lab</h2>
+                  <span className="eyebrow">CAMERA &amp; SPATIAL LAB · AZURE KINECT DK &amp; INSTA360 X4</span>
+                  <h2>4×4 Matrix &amp; Camera Optics Lab</h2>
                   <p>
-                    Exercises the production <code>canonicalPoseMeters</code> and{' '}
-                    <code>containedViewport</code> adapters against synthetic MediaPipe 0.10.21 centimeter
-                    inputs ({VIRTUAL_FACE_FOV_DEG}° vertical FOV).
+                    Tests <code>canonicalPoseMeters</code> ({VIRTUAL_FACE_FOV_DEG}° VFOV),{' '}
+                    <code>EquirectVirtualPtz</code> for Insta360 X4 Panoramic 2:1 UVC, and Azure Kinect DK
+                    optical basis rules.
                   </p>
                 </div>
 
+                <div className="readiness">
+                  {(Object.keys(CAPTURE_PROFILES) as CaptureProfileId[]).map((pid) => (
+                    <div className="readiness-row" key={pid}>
+                      <div>
+                        <strong>{CAPTURE_PROFILES[pid].label}</strong>
+                        <small>{CAPTURE_PROFILES[pid].note}</small>
+                      </div>
+                      <span className="badge-state badge-ready">UVC PROFILE</span>
+                    </div>
+                  ))}
+                  <div className="readiness-row">
+                    <div>
+                      <strong>Azure Kinect DK Native RGB-D (K4A 1.4.2)</strong>
+                      <small>
+                        720p BGRA32 + 640×576 NFOV_UNBINNED 30fps · diag(0.001,-0.001,-0.001) m
+                      </small>
+                    </div>
+                    <span className="badge-state badge-pending">NATIVE C++ PROBE</span>
+                  </div>
+                </div>
+
+                <div className="sub-heading">INSTA360 X4 2880×1440 (2:1) → 63° VIRTUAL-PTZ AIM</div>
+                <div className="control-grid">
+                  <label className="range-control" htmlFor="sim-x4-yaw">
+                    <span>
+                      X4 Virtual Pan (Yaw) <b>{simX4Yaw}°</b>
+                    </span>
+                    <input
+                      id="sim-x4-yaw"
+                      type="range"
+                      min={-180}
+                      max={180}
+                      step={5}
+                      value={simX4Yaw}
+                      onChange={(e) => setSimX4Yaw(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="range-control" htmlFor="sim-x4-pitch">
+                    <span>
+                      X4 Virtual Tilt (Pitch) <b>{simX4Pitch}°</b>
+                    </span>
+                    <input
+                      id="sim-x4-pitch"
+                      type="range"
+                      min={-65}
+                      max={65}
+                      step={5}
+                      value={simX4Pitch}
+                      onChange={(e) => setSimX4Pitch(Number(e.target.value))}
+                    />
+                  </label>
+                </div>
+                <div className="kv-grid">
+                  <div className="kv-cell">
+                    <span>2:1 Equirect Center UV</span>
+                    <strong>
+                      u={spatialFixture.x4CenterUv.u.toFixed(3)}, v={spatialFixture.x4CenterUv.v.toFixed(3)}
+                    </strong>
+                  </div>
+                  <div className="kv-cell">
+                    <span>Rectified Output Plate</span>
+                    <strong>1280×720 · 63° Pinhole</strong>
+                  </div>
+                </div>
+
+                <div className="sub-heading">MEDIAPIPE 0.10.21 SE(3) POSE MATRIX IN METERS</div>
                 <div className="control-grid">
                   <label className="range-control" htmlFor="sim-yaw">
                     <span>
-                      Head Yaw (+Y Axis) <b>{simYaw}°</b>
+                      Head Yaw (+Y) / Pitch (+X) / Roll (+Z){' '}
+                      <b>
+                        {simYaw}° / {simPitch}° / {simRoll}°
+                      </b>
                     </span>
                     <input
                       id="sim-yaw"
@@ -897,37 +1062,39 @@ export default function App() {
                       onChange={(e) => setSimYaw(Number(e.target.value))}
                     />
                   </label>
-                  <label className="range-control" htmlFor="sim-pitch">
-                    <span>
-                      Head Pitch (+X Axis) <b>{simPitch}°</b>
-                    </span>
-                    <input
-                      id="sim-pitch"
-                      type="range"
-                      min={-45}
-                      max={45}
-                      step={1}
-                      value={simPitch}
-                      onChange={(e) => setSimPitch(Number(e.target.value))}
-                    />
-                  </label>
-                  <label className="range-control" htmlFor="sim-roll">
-                    <span>
-                      Head Roll (+Z Axis) <b>{simRoll}°</b>
-                    </span>
-                    <input
-                      id="sim-roll"
-                      type="range"
-                      min={-45}
-                      max={45}
-                      step={1}
-                      value={simRoll}
-                      onChange={(e) => setSimRoll(Number(e.target.value))}
-                    />
-                  </label>
+                  <div className="kv-grid">
+                    <label className="range-control" htmlFor="sim-pitch">
+                      <span>
+                        Pitch <b>{simPitch}°</b>
+                      </span>
+                      <input
+                        id="sim-pitch"
+                        type="range"
+                        min={-45}
+                        max={45}
+                        step={1}
+                        value={simPitch}
+                        onChange={(e) => setSimPitch(Number(e.target.value))}
+                      />
+                    </label>
+                    <label className="range-control" htmlFor="sim-roll">
+                      <span>
+                        Roll <b>{simRoll}°</b>
+                      </span>
+                      <input
+                        id="sim-roll"
+                        type="range"
+                        min={-45}
+                        max={45}
+                        step={1}
+                        value={simRoll}
+                        onChange={(e) => setSimRoll(Number(e.target.value))}
+                      />
+                    </label>
+                  </div>
                   <label className="range-control" htmlFor="sim-dist-cm">
                     <span>
-                      Virtual Camera Z (MediaPipe cm) <b>{simDistanceCm} cm</b>
+                      Virtual Camera Depth <b>{simDistanceCm} cm</b>
                     </span>
                     <input
                       id="sim-dist-cm"
@@ -941,7 +1108,6 @@ export default function App() {
                   </label>
                 </div>
 
-                <div className="sub-heading">COLUMN-MAJOR SE(3) OUTPUT IN METERS (C · M_cm · C⁻¹)</div>
                 {spatialFixture.canonicalM ? (
                   <div className="matrix-grid" aria-label="4x4 column-major pose matrix in meters">
                     {[0, 1, 2, 3].map((row) =>
@@ -1013,31 +1179,31 @@ export default function App() {
             {tab === 'production' && (
               <>
                 <div className="panel-heading">
-                  <span className="eyebrow">CONTROL ROOM · ADR-004 &amp; ADR-009</span>
+                  <span className="eyebrow">CONTROL ROOM · ADR-004, ADR-009 &amp; ADR-011</span>
                   <h2>Readiness &amp; Contract Diagnostics</h2>
                   <p>
-                    Truthful subsystem status (no simulated connectivity) plus interactive verifiers for the
-                    repo&apos;s OBS v5 readback state machine and Ed25519 single-use QR primitive.
+                    Truthful subsystem status (no simulated connectivity) plus interactive verifiers for OBS
+                    v5 readback and Ed25519 single-use QR effect selection.
                   </p>
                 </div>
 
                 <div className="readiness">
                   <div className="readiness-row">
                     <div>
-                      <strong>3D Schematic Renderer</strong>
-                      <small>Offline Three.js 0.182 + RenderBoundary fallback</small>
+                      <strong>3D Schematic &amp; Offline GLB Renderer</strong>
+                      <small>Three.js 0.182 + GLTFLoader SHA-256 vault + RenderBoundary</small>
                     </div>
-                    <span className="badge-state badge-ready">PROTOTYPE READY</span>
+                    <span className="badge-state badge-ready">LOCAL RUNTIME READY</span>
                   </div>
                   <div className="readiness-row">
                     <div>
-                      <strong>/program Webcam + MediaPipe 0.10.21</strong>
+                      <strong>/program Webcam &amp; Insta360 X4 UVC</strong>
                       <small>
                         {liveProgram
-                          ? `${liveProgram.detail} · Samples ${liveProgram.samples} · Inf p95 ${
+                          ? `${liveProgram.detail} · ${liveProgram.cameraResolution ?? 'UVC'} · Inf p95 ${
                               liveProgram.inferenceP95Ms?.toFixed(1) ?? 'n/a'
                             }ms`
-                          : 'Single-owner route idle; open /program with performer consent'}
+                          : 'Single-owner route idle; supports 16:9 UVC & X4 2880×1440 Virtual-PTZ'}
                       </small>
                     </div>
                     <span className={`badge-state ${liveProgram ? 'badge-ready' : 'badge-pending'}`}>
@@ -1046,10 +1212,10 @@ export default function App() {
                   </div>
                   <div className="readiness-row">
                     <div>
-                      <strong>Azure Kinect Native Bridge</strong>
-                      <small>C++17 capture_contract verified; Windows 11 DK probe pending</small>
+                      <strong>Azure Kinect DK Native Host (C++17)</strong>
+                      <small>capture_contract (14/14 passed) + src/probe.cpp authored; Win11 DK pending</small>
                     </div>
-                    <span className="badge-state badge-pending">NOT CONNECTED</span>
+                    <span className="badge-state badge-pending">WIN11 GATE G10 PENDING</span>
                   </div>
                   <div className="readiness-row">
                     <div>
@@ -1155,11 +1321,11 @@ export default function App() {
             {tab === 'knowledge' && (
               <>
                 <div className="panel-heading">
-                  <span className="eyebrow">RECONCILED ARCHITECTURE &amp; RESEARCH KB</span>
+                  <span className="eyebrow">RECONCILED ARCHITECTURE &amp; HARDWARE KB</span>
                   <h2>Engineering Knowledge Shelf</h2>
                   <p>
-                    Synthesizes GitHub ADRs, the 2026-12-03 Modular Architecture &amp; Spatial Calibration
-                    Addendum, and Tracks A–F research with explicit evidence-level classification.
+                    Synthesizes GitHub ADRs, the Modular Architecture &amp; Spatial Calibration Addendum,
+                    Tracks A–F research, and Azure Kinect DK + Insta360 X4 hardware rules.
                   </p>
                 </div>
 
@@ -1170,7 +1336,7 @@ export default function App() {
                       ['obs', 'A · OBS'],
                       ['tracking', 'B · Tracking'],
                       ['mediapipe', 'C · MediaPipe'],
-                      ['kinect', 'D · Kinect'],
+                      ['kinect', 'D · Kinect & X4'],
                       ['assets', 'E · Assets'],
                       ['security', 'F · Security'],
                     ] as const
@@ -1225,7 +1391,7 @@ export default function App() {
         </div>
 
         <footer>
-          <span>HAI AR STUDIO · BLUE CARBON PRODUCTION WORKSPACE</span>
+          <span>HAI AR STUDIO · AZURE KINECT DK &amp; INSTA360 X4 ARCHITECTURE</span>
           <span>OFFLINE-READY · SINGLE CAMERA OWNER · INDEPENDENT OBS READBACK</span>
         </footer>
       </main>

@@ -2,11 +2,12 @@ import { normalizePreset, PRESETS, validPreset } from './presets'
 import type { HelmetPreset, NormalizedHelmetPreset } from './presets'
 
 /**
- * Immutable Published Revision Vault & Cross-Tab Studio/Program Bus (ADR-003, MA-08).
+ * Immutable Published Revision Vault & Cross-Tab Studio/Program Bus (ADR-003, MA-08, ADR-011).
  *
  * Editing a Studio draft NEVER mutates the active published revision rendered by
  * `/program`. Only an explicit publish or revision selection pins a revision for
- * `/program`. No biometric, camera frame, or credential data ever crosses this bus.
+ * `/program`. Revisions may reference either a procedural schematic OR a locally
+ * validated, SHA-256-pinned GLB asset stored in the offline IndexedDB vault.
  */
 
 export const REVISIONS_KEY = 'hai-studio.published-revisions.v1'
@@ -15,11 +16,21 @@ export const STUDIO_BUS_CHANNEL = 'hai-studio.bus.v1'
 export const MAX_STORED_REVISIONS = 24
 export const TELEMETRY_TTL_MS = 3500
 
+export type RevisionAssetSource =
+  | Readonly<{ kind: 'procedural-schematic' }>
+  | Readonly<{
+      kind: 'local-glb'
+      glbSha256: string
+      fileName: string
+      byteLength: number
+    }>
+
 export type PublishedRevision = Readonly<{
   revisionId: string
   sha256: string
   publishedAtIso: string
-  assetClass: 'procedural-schematic'
+  assetClass: 'procedural-schematic' | 'local-validated-glb'
+  assetSource?: RevisionAssetSource
   preset: NormalizedHelmetPreset
 }>
 
@@ -33,6 +44,9 @@ export type ProgramTelemetryPacket = Readonly<{
   renderP50Ms: number | null
   renderP95Ms: number | null
   activeRevisionId: string
+  assetClass: 'procedural-schematic' | 'local-validated-glb'
+  cameraHardwareKind?: string
+  cameraResolution?: string
   filterMode: 'raw' | 'one-euro'
   updatedAtMs: number
 }>
@@ -44,7 +58,10 @@ export type StudioBusMessage =
 const REV_ID = /^[A-Za-z0-9_-]{3,96}$/
 const SHA_HEX = /^[a-f0-9]{64}$/
 
-export function canonicalPresetJson(preset: HelmetPreset): string {
+export function canonicalPresetJson(
+  preset: HelmetPreset,
+  assetSource: RevisionAssetSource = { kind: 'procedural-schematic' },
+): string {
   const n = normalizePreset(preset)
   return JSON.stringify({
     id: n.id,
@@ -62,11 +79,18 @@ export function canonicalPresetJson(preset: HelmetPreset): string {
     offsetY: Number(n.offsetY.toFixed(4)),
     offsetZ: Number(n.offsetZ.toFixed(4)),
     pitchDeg: Number(n.pitchDeg.toFixed(2)),
+    asset:
+      assetSource.kind === 'local-glb'
+        ? { kind: 'local-glb', glbSha256: assetSource.glbSha256.toLowerCase() }
+        : { kind: 'procedural-schematic' },
   })
 }
 
-export async function computePresetSha256(preset: HelmetPreset): Promise<string> {
-  const canonical = canonicalPresetJson(preset)
+export async function computePresetSha256(
+  preset: HelmetPreset,
+  assetSource: RevisionAssetSource = { kind: 'procedural-schematic' },
+): Promise<string> {
+  const canonical = canonicalPresetJson(preset, assetSource)
   const bytes = new TextEncoder().encode(canonical)
   const digest = await crypto.subtle.digest('SHA-256', bytes)
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
@@ -78,12 +102,35 @@ export const BASELINE_REVISION: PublishedRevision = Object.freeze({
   sha256: '015f4e6d8a9c72b3e41f0c82a9d3b7e541c8a0f29b6d4e137c5a8f02d4b6e810',
   publishedAtIso: '2026-12-04T00:00:00.000Z',
   assetClass: 'procedural-schematic',
+  assetSource: Object.freeze({ kind: 'procedural-schematic' }),
   preset: Object.freeze(normalizePreset(PRESETS.verse)),
 })
+
+function validAssetSource(input: unknown): input is RevisionAssetSource {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false
+  const a = input as Record<string, unknown>
+  if (a.kind === 'procedural-schematic') return true
+  if (a.kind === 'local-glb') {
+    return (
+      typeof a.glbSha256 === 'string' &&
+      SHA_HEX.test(a.glbSha256) &&
+      typeof a.fileName === 'string' &&
+      a.fileName.length > 0 &&
+      a.fileName.length <= 180 &&
+      typeof a.byteLength === 'number' &&
+      Number.isSafeInteger(a.byteLength) &&
+      a.byteLength > 0
+    )
+  }
+  return false
+}
 
 export function validRevision(input: unknown): input is PublishedRevision {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return false
   const r = input as Record<string, unknown>
+  const classOk =
+    r.assetClass === 'procedural-schematic' || r.assetClass === 'local-validated-glb'
+  const sourceOk = r.assetSource === undefined || validAssetSource(r.assetSource)
   return (
     typeof r.revisionId === 'string' &&
     REV_ID.test(r.revisionId) &&
@@ -92,7 +139,8 @@ export function validRevision(input: unknown): input is PublishedRevision {
     typeof r.publishedAtIso === 'string' &&
     r.publishedAtIso.length >= 10 &&
     r.publishedAtIso.length <= 40 &&
-    r.assetClass === 'procedural-schematic' &&
+    classOk &&
+    sourceOk &&
     validPreset(r.preset)
   )
 }
@@ -103,9 +151,13 @@ export function loadPublishedRevisions(): PublishedRevision[] {
     if (!raw) return [BASELINE_REVISION]
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return [BASELINE_REVISION]
-    const valid = parsed
-      .filter(validRevision)
-      .map((r) => Object.freeze({ ...r, preset: Object.freeze(normalizePreset(r.preset)) }))
+    const valid = parsed.filter(validRevision).map((r) =>
+      Object.freeze({
+        ...r,
+        assetSource: r.assetSource ?? Object.freeze({ kind: 'procedural-schematic' as const }),
+        preset: Object.freeze(normalizePreset(r.preset)),
+      }),
+    )
     return valid.length > 0 ? valid : [BASELINE_REVISION]
   } catch {
     return [BASELINE_REVISION]
@@ -141,14 +193,16 @@ function broadcastMessage(message: StudioBusMessage): void {
 export async function publishPresetRevision(
   preset: HelmetPreset,
   now = new Date(),
+  assetSource: RevisionAssetSource = { kind: 'procedural-schematic' },
 ): Promise<{ ok: boolean; revision: PublishedRevision; persisted: boolean }> {
-  if (!validPreset(preset)) {
+  if (!validPreset(preset) || !validAssetSource(assetSource)) {
     return { ok: false, revision: loadActiveRevision(), persisted: false }
   }
   const normalized = normalizePreset(preset)
-  const sha256 = await computePresetSha256(normalized)
+  const sha256 = await computePresetSha256(normalized, assetSource)
   const existing = loadPublishedRevisions()
-  const safeSlug = normalized.id.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 24) || 'preset'
+  const prefix = assetSource.kind === 'local-glb' ? 'glb' : normalized.id
+  const safeSlug = prefix.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 24) || 'preset'
   const revisionId = `${safeSlug}-${sha256.slice(0, 10)}`
   const duplicate = existing.find((r) => r.revisionId === revisionId && r.sha256 === sha256)
   const revision: PublishedRevision =
@@ -157,7 +211,9 @@ export async function publishPresetRevision(
       revisionId,
       sha256,
       publishedAtIso: now.toISOString(),
-      assetClass: 'procedural-schematic',
+      assetClass:
+        assetSource.kind === 'local-glb' ? 'local-validated-glb' : 'procedural-schematic',
+      assetSource: Object.freeze({ ...assetSource }),
       preset: Object.freeze(normalized),
     })
 

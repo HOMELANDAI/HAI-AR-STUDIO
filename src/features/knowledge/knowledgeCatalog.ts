@@ -31,7 +31,7 @@ export const KNOWLEDGE_ENTRIES: readonly KnowledgeEntry[] = Object.freeze([
     title: 'Single Opaque WebGL Composite for OBS 33.0.3 (CEF 150)',
     evidence: 'typecheck-build-tested',
     summary:
-      'Dedicated /program route owns webcam capture, draws the RGB snapshot plate and matching 3D pose in one opaque sRGB WebGL frame, and eliminates inter-process alpha drift. Opaque Window Capture is fallback #1; Spout2 1.15.0 is reserved only if a native renderer is justified.',
+      'Dedicated /program route owns camera capture, draws the RGB snapshot plate and matching 3D pose in one opaque sRGB WebGL frame, and eliminates inter-process alpha drift. Opaque Window Capture is fallback #1; Spout2 1.15.0 is reserved only if a native renderer is justified.',
     artifacts: ['src/features/program/ProgramRuntime.ts', 'docs/acceptance/PROGRAM_PREFLIGHT.md'],
   },
   {
@@ -58,11 +58,11 @@ export const KNOWLEDGE_ENTRIES: readonly KnowledgeEntry[] = Object.freeze([
     id: 'kb-head-occluder',
     track: 'tracking',
     code: 'TRACK B & E · G4',
-    title: 'Canonical Depth-Only Head Ellipsoid Occluder',
+    title: 'Canonical & Embedded GLB Depth-Only Head Occluders',
     evidence: 'working-local-runtime',
     summary:
-      'Renders an invisible depth-writing canonical head volume (colorWrite=false, depthWrite=true, renderOrder=-1) before helmet meshes so rear collar and ear-pod geometry clip realistically behind the performer head. Binary person segmentation is never used to infer front/back hand depth.',
-    artifacts: ['src/features/helmet/HelmetScene.tsx', 'src/features/program/ProgramRuntime.ts'],
+      'Renders an invisible depth-writing canonical head volume (colorWrite=false, depthWrite=true, renderOrder=-1) or automatically converts embedded *occluder* meshes inside imported GLBs so rear collar and ear-pod geometry clip realistically behind the performer head.',
+    artifacts: ['src/features/vault/glbRuntimeLoader.ts', 'src/features/program/ProgramRuntime.ts'],
   },
   {
     id: 'kb-mediapipe-01021',
@@ -85,24 +85,34 @@ export const KNOWLEDGE_ENTRIES: readonly KnowledgeEntry[] = Object.freeze([
     artifacts: ['src/features/camera/frameCoherence.ts', 'src/features/camera/BrowserRgbProvider.ts'],
   },
   {
+    id: 'kb-insta360-x4',
+    track: 'kinect',
+    code: 'TRACK D2 · ADR-011 / G11',
+    title: 'Insta360 X4 USB Webcam Mode & 2880×1440 (2:1) Virtual-PTZ Rectifier',
+    evidence: 'working-local-runtime',
+    summary:
+      'Insta360 X4 (dual 1/2" CMOS, f/1.9, fw v1.2.21+) exposes USB UVC Webcam Mode: standard 16:9 single-lens streams and 2880×1440@30fps Panoramic 2:1 stitched equirectangular output (no HDMI switcher out). EquirectVirtualPtz rectifies 2:1 panoramic frames into distortion-free 63° VFOV pinhole views with arrow-key pan/tilt before MediaPipe inference.',
+    artifacts: ['src/features/camera/equirectRectifier.ts', 'docs/hardware/AZURE_KINECT_AND_INSTA360_X4.md'],
+  },
+  {
     id: 'kb-kinect-contract',
     track: 'kinect',
     code: 'TRACK D · SC-02 / SC-04 / G10',
-    title: 'Native Kinect Sensor 1.4.2 Contract & 32-vs-33 Skeleton Boundary',
+    title: 'Azure Kinect DK Native C++17 Probe (1.4.2) & Dual-Camera Registration',
     evidence: 'planned-hardware-pending',
     summary:
-      'Portable C++17 capture_contract validates uint16 depth mm (0 = invalid), stride padding, separate color/depth device clocks, and optical-to-HAI basis diag(0.001, -0.001, -0.001). Azure Kinect DK is discontinued (Body Tracking 1.1.2 requires NVIDIA GPU); Orbbec Femto Bolt K4A Wrapper 2.0.12 is evaluated only if DK hardware fails qualification.',
-    artifacts: ['native/camera-host/src/capture_contract.hpp', 'docs/knowledge/addendum-2026-12-03/SPATIAL_CALIBRATION_ALIGNMENT.md'],
+      'Portable capture_contract (14/14 C++ checks) + RAII src/probe.cpp acquire synchronized 720p BGRA32 + 640×576 NFOV_UNBINNED DEPTH16 (0 mm = invalid, diag(0.001,-0.001,-0.001) optical-to-HAI meters). BrowserRgbProvider warns against opening Kinect 4K UVC in browser while native K4A owns the sensor; Kinect-to-X4 alignment uses shared ChArUco extrinsics.',
+    artifacts: ['native/camera-host/src/probe.cpp', 'native/camera-host/src/capture_contract.hpp', 'docs/hardware/AZURE_KINECT_AND_INSTA360_X4.md'],
   },
   {
     id: 'kb-asset-vault',
     track: 'assets',
-    code: 'TRACK E · ADR-003 / MA-08',
-    title: 'Immutable SHA-256 Revisions & Offline Binary GLB Inspector',
+    code: 'TRACK E · ADR-003 / ADR-011 / MA-08',
+    title: 'SHA-256 IndexedDB GLB Vault, Runtime GLTFLoader & Immutable Revisions',
     evidence: 'working-local-runtime',
     summary:
-      'Separates mutable Studio drafts from SHA-256-pinned published revisions synced to /program via BroadcastChannel. Local .glb inspector verifies glTF 2.0 binary magic, 4-byte chunk alignment, meter bounding spans (0.12–0.65 m), 60k-triangle hypothesis targets, KTX2/Meshopt extensions, and anchor/occluder nodes offline.',
-    artifacts: ['src/domain/revisions.ts', 'src/features/vault/glbInspector.ts'],
+      'Local .glb files are validated offline, stored by SHA-256 in IndexedDB, verified before GLTFLoader.parse, and rendered in both Studio and /program with deterministic GPU disposal. Clearly distinguishes procedural schematics from locally validated GLBs until owner 3-performer Gate G4 sign-off.',
+    artifacts: ['src/features/vault/localGlbStore.ts', 'src/features/vault/glbRuntimeLoader.ts', 'src/domain/revisions.ts'],
   },
   {
     id: 'kb-security-qr',
@@ -111,7 +121,7 @@ export const KNOWLEDGE_ENTRIES: readonly KnowledgeEntry[] = Object.freeze([
     title: 'Loopback Admission, Ed25519 Single-Use QR & Biometric Privacy',
     evidence: 'working-local-runtime',
     summary:
-      'OBS WebSocket binds wildcard by default and requires Windows Firewall restriction + loopback authenticated bridge (Origin/Host + constant-time token + role allowlist). HAI-EFFECT-QR-v1 tokens use fixed Ed25519 JWS signatures, <=300s TTL, approved SHA-256 lookup, and single-use (aud, jti) nonces—never URLs. Face geometry remains transient in RAM with explicit performer consent.',
+      'OBS WebSocket binds wildcard by default and requires Windows Firewall restriction + loopback authenticated bridge (Origin/Host + constant-time token + role allowlist). HAI-EFFECT-QR-v1 tokens use fixed Ed25519 JWS signatures, <=300s TTL, approved SHA-256 lookup, and single-use (aud, jti) nonces—never URLs.',
     artifacts: ['services/producer-bridge/admission.mjs', 'services/producer-bridge/effectQr.mjs', 'src/features/production/contractVerifier.ts'],
   },
 ])
