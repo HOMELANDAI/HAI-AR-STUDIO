@@ -10,3 +10,4 @@ coverage/
 .cache/
 public/vision/
 .review-test-build/
+build/

@@ -115,13 +115,33 @@ export const KNOWLEDGE_ENTRIES: readonly KnowledgeEntry[] = Object.freeze([
     artifacts: ['src/features/vault/localGlbStore.ts', 'src/features/vault/glbRuntimeLoader.ts', 'src/domain/revisions.ts'],
   },
   {
-    id: 'kb-security-qr',
-    track: 'security',
-    code: 'TRACK F · ADR-009 / MA-09 / G8–G9',
-    title: 'Loopback Admission, Ed25519 Single-Use QR & Biometric Privacy',
+    id: 'kb-body-retargeter',
+    track: 'tracking',
+    code: 'SK-021 · R-D2 / ADR-012',
+    title: 'Explicit 33-MediaPipe vs. 32-Kinect Semantic Body Retargeter',
     evidence: 'working-local-runtime',
     summary:
-      'OBS WebSocket binds wildcard by default and requires Windows Firewall restriction + loopback authenticated bridge (Origin/Host + constant-time token + role allowlist). HAI-EFFECT-QR-v1 tokens use fixed Ed25519 JWS signatures, <=300s TTL, approved SHA-256 lookup, and single-use (aud, jti) nonces—never URLs.',
-    artifacts: ['services/producer-bridge/admission.mjs', 'services/producer-bridge/effectQr.mjs', 'src/features/production/contractVerifier.ts'],
+      'Separates 33 MediaPipe hip-centered worldLandmarks (hai-hip-centered-meters, no native bone twist) from 32 Azure Kinect Body Tracking 1.1.2 joints (hai-kinect-depth-camera-meters with B = diag(1,-1,-1) conjugated quaternions and MEDIUM confidence gating). Never equates joint indices or claims hip-centered pose is metric camera position.',
+    artifacts: ['src/features/tracking/bodyRetargeter.ts', 'src/features/tracking/bodyRetargeter.test.ts'],
+  },
+  {
+    id: 'kb-security-qr',
+    track: 'security',
+    code: 'TRACK F · ADR-009 / ADR-012 / G7–G9',
+    title: 'Loopback OBS v5 Producer Bridge, Durable Nonce Store & Ed25519 QR',
+    evidence: 'working-local-runtime',
+    summary:
+      'server.mjs binds strictly to 127.0.0.1, enforces Origin/Host + 43-char role bearer tokens, authenticates to obs-websocket v5 via salted SHA-256 (obsV5Client.mjs), and persists approved revisions + single-use (aud, jti) Ed25519 QR nonces across restarts via fsync + atomic rename (durableStore.mjs). OBS passwords never leave the server.',
+    artifacts: ['services/producer-bridge/server.mjs', 'services/producer-bridge/obsV5Client.mjs', 'services/producer-bridge/durableStore.mjs'],
+  },
+  {
+    id: 'kb-nvidia-amd-phase-a',
+    track: 'assets',
+    code: 'PHASE A–E · ADR-013 / M1C–M3N',
+    title: 'Vendor-Neutral NVIDIA/AMD Telemetry, Audio2Face-3D Arbitrator & Kimodo SOMA v1.2 BVH Pipeline',
+    evidence: 'working-local-runtime',
+    summary:
+      'Keeps core browser bundle vendor-SDK-free while providing WebGL NVENC/AMF probing, 64-bit Windows VRAM inventory import, portable C++17 NVML/DXGI & Audio2Face-3D contracts (2.5 GiB emotionExecutor cap + dropout decay), pinned offline Kimodo-SOMA-RP-v1.2 (somaskel77, TEXT_ENCODER_DEVICE=cpu <3 GiB VRAM, SMPL-X rejected) BVH-to-HAI retargeting, and Phase E single-authority channel profiles.',
+    artifacts: ['src/contracts/gpu-capabilities.ts', 'src/features/motion-studio/bvhSomaRetargeter.ts', 'services/kimodo-worker/jobPolicy.mjs', 'docs/hardware/NVIDIA_AMD_INTEGRATION_ROADMAP.md'],
   },
 ])

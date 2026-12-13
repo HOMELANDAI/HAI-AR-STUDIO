@@ -23,6 +23,16 @@ import type {
   PublishedRevision,
   RevisionAssetSource,
 } from './domain/revisions'
+import {
+  DEFAULT_CHANNEL_PROFILES,
+} from './contracts/animation'
+import type { WorkstationInventory } from './contracts/gpu-capabilities'
+import { evaluateBackgroundAiAdmission } from './contracts/gpu-capabilities'
+import {
+  inspectGlbMorphTargets,
+  validateBakedMotionClipForBroadcast,
+} from './features/assets/assetManifest'
+import type { GlbMorphTargetReport } from './features/assets/assetManifest'
 import { CAPTURE_PROFILES } from './features/camera/BrowserRgbProvider'
 import type { CaptureProfileId } from './features/camera/BrowserRgbProvider'
 import { equirectUvForRectilinearPixel } from './features/camera/equirectRectifier'
@@ -32,6 +42,8 @@ import {
   KNOWLEDGE_ENTRIES,
 } from './features/knowledge/knowledgeCatalog'
 import type { KnowledgeTrackId } from './features/knowledge/knowledgeCatalog'
+import { retargetSomaBvhToHai } from './features/motion-studio/bvhSomaRetargeter'
+import type { SomaRetargetReport } from './features/motion-studio/bvhSomaRetargeter'
 import {
   generateEphemeralEd25519KeyPair,
   mintSignedEffectQr,
@@ -39,12 +51,25 @@ import {
 } from './features/production/contractVerifier'
 import type { ProducerRole } from './features/production/contractVerifier'
 import {
+  parseWorkstationInventoryJson,
+  probeBrowserGpuAdapter,
+} from './features/production/gpuProbe'
+import {
   newOutput,
   observeEvent,
   observePoll,
   visiblePhase,
 } from './features/production/obsOutputState'
 import type { OutputView } from './features/production/obsOutputState'
+import {
+  DISCONNECTED_BRIDGE_STATUS,
+  ProducerBridgeClient,
+} from './features/production/ProducerBridgeClient'
+import type { BridgeRemoteStatus } from './features/production/ProducerBridgeClient'
+import {
+  retargetKinectBody32,
+  retargetMediaPipePose33,
+} from './features/tracking/bodyRetargeter'
 import {
   canonicalPoseMeters,
   containedViewport,
@@ -97,6 +122,14 @@ export default function App() {
   const [pinnedRevision, setPinnedRevision] = useState<PublishedRevision>(() => loadActiveRevision())
   const [storedGlbs, setStoredGlbs] = useState<StoredGlbRecord[]>([])
   const [glbReport, setGlbReport] = useState<GlbInspectionReport | null>(null)
+  const [morphReport, setMorphReport] = useState<GlbMorphTargetReport | null>(null)
+  const [bvhReport, setBvhReport] = useState<SomaRetargetReport | null>(null)
+  const [bvhApproved, setBvhApproved] = useState(false)
+
+  // NVIDIA & AMD Phase A Hardware Inventory & Phase E Channel Ownership (ADR-013)
+  const [browserGpu] = useState(() => probeBrowserGpuAdapter())
+  const [workstationInventory, setWorkstationInventory] = useState<WorkstationInventory | null>(null)
+  const [channelProfileId, setChannelProfileId] = useState<string>('m1_verse_helmet')
 
   // Cross-tab observed /program telemetry (never fabricated; expires if stale > 3.5s)
   const [programTelemetry, setProgramTelemetry] = useState<ProgramTelemetryPacket | null>(null)
@@ -124,8 +157,36 @@ export default function App() {
   const qrKeyPairRef = useRef<CryptoKeyPair | null>(null)
   const qrConsumedNoncesRef = useRef<Set<string>>(new Set())
 
+  // Authenticated Loopback Producer Bridge state (in-memory token only; never stored in localStorage)
+  const bridgeClientRef = useRef(new ProducerBridgeClient('http://127.0.0.1:8787'))
+  const [bridgeToken, setBridgeToken] = useState('')
+  const [bridgeSceneInput, setBridgeSceneInput] = useState('HAI Program Scene')
+  const [bridgeStatus, setBridgeStatus] = useState<BridgeRemoteStatus>(DISCONNECTED_BRIDGE_STATUS)
+
   // Knowledge Shelf filter
   const [kbFilter, setKbFilter] = useState<KnowledgeTrackId>('all')
+
+  const bodyRetargetFixture = useMemo(() => {
+    const mp33 = Array.from({ length: 33 }, () => ({ x: 0, y: 0, z: 0, visibility: 0.92 }))
+    mp33[11] = { x: -0.18, y: -0.46, z: -0.03, visibility: 0.96 }
+    mp33[12] = { x: 0.18, y: -0.46, z: -0.03, visibility: 0.95 }
+    mp33[23] = { x: -0.11, y: 0, z: 0, visibility: 0.98 }
+    mp33[24] = { x: 0.11, y: 0, z: 0, visibility: 0.98 }
+    const k32: Array<{
+      positionMm: readonly [number, number, number]
+      orientationWXYZ: readonly [number, number, number, number]
+      confidenceLevel: 0 | 1 | 2 | 3
+    }> = Array.from({ length: 32 }, () => ({
+      positionMm: [0, 0, 1950],
+      orientationWXYZ: [1, 0, 0, 0],
+      confidenceLevel: 2,
+    }))
+    k32[0] = { positionMm: [40, 120, 1950], orientationWXYZ: [1, 0, 0, 0], confidenceLevel: 3 }
+    return {
+      mp: retargetMediaPipePose33(mp33, 100),
+      kinect: retargetKinectBody32(k32, 100_000),
+    }
+  }, [])
 
   const normalizedDraft = useMemo(() => normalizePreset(preset), [preset])
   const isDraftMatchingPinned = useMemo(
@@ -160,6 +221,29 @@ export default function App() {
     programTelemetry && clockNow - programTelemetry.updatedAtMs <= TELEMETRY_TTL_MS
       ? programTelemetry
       : null
+
+  const activeGpuAdapter = workstationInventory?.gpus[0] ?? browserGpu
+  const activeChannelProfile =
+    DEFAULT_CHANNEL_PROFILES[channelProfileId] ?? DEFAULT_CHANNEL_PROFILES.m1_verse_helmet
+
+  const kimodoAdmission = useMemo(() => {
+    const obsStreamActive =
+      bridgeStatus.bridge === 'authenticated' &&
+      bridgeStatus.streamPhase !== 'stopped' &&
+      bridgeStatus.streamPhase !== 'unknown'
+    const obsRecordActive =
+      bridgeStatus.bridge === 'authenticated' &&
+      bridgeStatus.recordPhase !== 'stopped' &&
+      bridgeStatus.recordPhase !== 'unknown'
+    return evaluateBackgroundAiAdmission({
+      liveProgramActive: Boolean(liveProgram),
+      obsStreamActive,
+      obsRecordActive,
+      requiredVramBytes: 3 * 1024 ** 3, // Kimodo-SOMA-RP-v1.2 with TEXT_ENCODER_DEVICE=cpu (<3 GiB)
+      adapter: activeGpuAdapter,
+      telemetry: null,
+    })
+  }, [liveProgram, bridgeStatus, activeGpuAdapter])
 
   const selectPreset = (id: PresetId) => {
     setActivePresetId(id)
@@ -218,6 +302,7 @@ export default function App() {
     const buffer = await file.arrayBuffer()
     const stored = await storeValidatedGlb(file.name, buffer)
     setGlbReport(stored.report)
+    setMorphReport(inspectGlbMorphTargets(buffer))
     if (stored.ok && stored.record) {
       const updatedList = await listStoredGlbs()
       setStoredGlbs(updatedList)
@@ -234,6 +319,47 @@ export default function App() {
       setNotice(
         `GLB validation failed for ${file.name}: ${stored.report.errors[0] ?? 'binary format error'}.`,
       )
+    }
+    event.target.value = ''
+  }
+
+  const handleBvhFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    if (!file) return
+    try {
+      const text = await file.text()
+      const report = await retargetSomaBvhToHai({
+        clipId: `bvh-${Date.now()}`,
+        name: file.name,
+        bvhText: text,
+      })
+      setBvhReport(report)
+      setBvhApproved(false)
+      setNotice(
+        `Retargeted offline BVH "${file.name}" (${report.mappedHaiJoints.length} HAI semantic joints, ${report.clip.frameCount} frames @ ${report.clip.fps} fps). Review & approve before broadcast.`,
+      )
+    } catch (err) {
+      setBvhReport(null)
+      setNotice(`BVH parse/retarget error: ${err instanceof Error ? err.message : 'invalid BVH'}`)
+    }
+    event.target.value = ''
+  }
+
+  const handleInventoryFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    if (!file) return
+    const text = await file.text()
+    const parsed = parseWorkstationInventoryJson(text)
+    if (parsed.ok) {
+      setWorkstationInventory(parsed.inventory)
+      const primary = parsed.inventory.gpus[0]
+      setNotice(
+        `Imported Windows 11 hardware inventory: ${primary.name} (${primary.recommendedObsEncoder.toUpperCase()}, ${
+          primary.vramTotalBytes ? `${(primary.vramTotalBytes / 1024 ** 3).toFixed(1)} GiB VRAM` : 'VRAM unprobed'
+        }).`,
+      )
+    } else {
+      setNotice(`Hardware inventory rejected: ${parsed.error}`)
     }
     event.target.value = ''
   }
@@ -700,6 +826,16 @@ export default function App() {
                               : 'No accessor min/max'}
                           </strong>
                         </div>
+                        {morphReport && (
+                          <div className="kv-cell">
+                            <span>Audio2Face-3D ARKit-52</span>
+                            <strong>
+                              {morphReport.audio2FaceReady
+                                ? `READY (${morphReport.arkit52Matched.length}/52)`
+                                : `RIGID / ${morphReport.arkit52Matched.length}/52`}
+                            </strong>
+                          </div>
+                        )}
                       </div>
                       {glbReport.errors.length > 0 && (
                         <ul className="err-list">
@@ -715,6 +851,66 @@ export default function App() {
                           ))}
                         </ul>
                       )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="glb-box">
+                  <div className="glb-box-header">
+                    <span>Offline Motion Inspector (.bvh · Kimodo somaskel77 → HAI Rig)</span>
+                    <label className="file-btn" htmlFor="input-bvh-inspector">
+                      Import .bvh
+                      <input
+                        id="input-bvh-inspector"
+                        type="file"
+                        accept=".bvh,text/plain"
+                        onChange={(e) => {
+                          void handleBvhFile(e)
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {bvhReport && (
+                    <div className="glb-report">
+                      <div className="kv-grid">
+                        <div className="kv-cell">
+                          <span>Clip / Cadence</span>
+                          <strong>
+                            {bvhReport.clip.name} · {bvhReport.clip.frameCount}f @ {bvhReport.clip.fps} fps
+                          </strong>
+                        </div>
+                        <div className="kv-cell">
+                          <span>SOMA → HAI Semantic</span>
+                          <strong>
+                            {bvhReport.mappedHaiJoints.length} HAI joints (from {bvhReport.totalSourceJoints})
+                          </strong>
+                        </div>
+                        <div className="kv-cell">
+                          <span>SHA-256 Digest</span>
+                          <strong title={bvhReport.clip.sha256}>{bvhReport.clip.sha256.slice(0, 16)}...</strong>
+                        </div>
+                        <div className="kv-cell">
+                          <span>Broadcast Gate</span>
+                          <strong>
+                            {
+                              validateBakedMotionClipForBroadcast({
+                                ...bvhReport.clip,
+                                approvedForBroadcast: bvhApproved,
+                              }).eligible
+                                ? 'APPROVED FOR VAULT'
+                                : 'OFFLINE DRAFT (BLOCKED)'
+                            }
+                          </strong>
+                        </div>
+                      </div>
+                      <div className="action-row">
+                        <button
+                          className="small-btn"
+                          onClick={() => setBvhApproved((prev) => !prev)}
+                        >
+                          {bvhApproved ? 'Revoke Broadcast Approval' : 'Approve Baked Clip for Broadcast'}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1162,6 +1358,22 @@ export default function App() {
                   </div>
                 </div>
 
+                <div className="sub-heading">33-MEDIAPIPE VS 32-KINECT SEMANTIC BODY RETARGETER (R-D2)</div>
+                <div className="kv-grid">
+                  <div className="kv-cell">
+                    <span>MediaPipe Pose (33 → Hip-Centered)</span>
+                    <strong>
+                      {bodyRetargetFixture.mp?.coordinateSpace} ({Object.keys(bodyRetargetFixture.mp?.joints ?? {}).length} joints)
+                    </strong>
+                  </div>
+                  <div className="kv-cell">
+                    <span>Azure Kinect BT (32 → Depth Cam)</span>
+                    <strong>
+                      {bodyRetargetFixture.kinect?.coordinateSpace} (pelvis Z={bodyRetargetFixture.kinect?.joints.pelvis?.positionMeters[2].toFixed(2)}m)
+                    </strong>
+                  </div>
+                </div>
+
                 <div className="action-row">
                   <a id="btn-launch-program-spatial" className="primary" href="/program">
                     Open /program Camera Preflight ↗
@@ -1179,11 +1391,11 @@ export default function App() {
             {tab === 'production' && (
               <>
                 <div className="panel-heading">
-                  <span className="eyebrow">CONTROL ROOM · ADR-004, ADR-009 &amp; ADR-011</span>
-                  <h2>Readiness &amp; Contract Diagnostics</h2>
+                  <span className="eyebrow">CONTROL ROOM · ADR-004, ADR-009, ADR-011 &amp; ADR-012</span>
+                  <h2>OBS Bridge &amp; Contract Diagnostics</h2>
                   <p>
-                    Truthful subsystem status (no simulated connectivity) plus interactive verifiers for OBS
-                    v5 readback and Ed25519 single-use QR effect selection.
+                    Connects to the loopback authenticated Producer Bridge (<code>npm run bridge</code> on{' '}
+                    <code>127.0.0.1:8787</code>) with server-only OBS v5 credentials and durable QR nonces.
                   </p>
                 </div>
 
@@ -1219,11 +1431,141 @@ export default function App() {
                   </div>
                   <div className="readiness-row">
                     <div>
-                      <strong>OBS 33.0.3 Stream &amp; Record Bridge</strong>
-                      <small>obsOutputState primitive tested; loopback daemon not running</small>
+                      <strong>Loopback OBS v5 Producer Bridge</strong>
+                      <small>{bridgeStatus.detail}</small>
                     </div>
-                    <span className="badge-state badge-pending">DISCONNECTED</span>
+                    <span
+                      className={`badge-state ${
+                        bridgeStatus.bridge === 'authenticated'
+                          ? bridgeStatus.obsConnected
+                            ? 'badge-ready'
+                            : 'badge-pending'
+                          : bridgeStatus.bridge === 'error'
+                            ? 'badge-error'
+                            : 'badge-pending'
+                      }`}
+                    >
+                      {bridgeStatus.bridge === 'authenticated'
+                        ? bridgeStatus.obsConnected
+                          ? `OBS LIVE (${bridgeStatus.role})`
+                          : `BRIDGE OK · OBS OFF`
+                        : bridgeStatus.bridge.toUpperCase()}
+                    </span>
                   </div>
+                </div>
+
+                <div className="sub-heading">AUTHENTICATED LOOPBACK BRIDGE (127.0.0.1:8787 · NO BROWSER SECRETS)</div>
+                <div className="diag-card">
+                  <label className="text-control" htmlFor="input-bridge-token">
+                    <span>43-Char Ephemeral Session Bearer Token (in-memory only, never persisted)</span>
+                    <input
+                      id="input-bridge-token"
+                      type="password"
+                      autoComplete="off"
+                      placeholder="Paste HAI_PRODUCER_TOKEN from `npm run bridge`..."
+                      value={bridgeToken}
+                      onChange={(e) => {
+                        setBridgeToken(e.target.value)
+                        bridgeClientRef.current.setSessionToken(e.target.value)
+                      }}
+                    />
+                  </label>
+                  <div className="action-row">
+                    <button
+                      id="btn-bridge-connect"
+                      className="small-btn"
+                      onClick={() => {
+                        bridgeClientRef.current.setSessionToken(bridgeToken)
+                        void bridgeClientRef.current.fetchStatus().then(setBridgeStatus)
+                      }}
+                    >
+                      Connect / Poll Status
+                    </button>
+                    <button
+                      className="small-btn"
+                      disabled={bridgeStatus.bridge !== 'authenticated'}
+                      onClick={() => {
+                        void bridgeClientRef.current
+                          .approveRevision(pinnedRevision.revisionId, pinnedRevision.sha256)
+                          .then(setBridgeStatus)
+                      }}
+                    >
+                      Approve Pinned Rev
+                    </button>
+                  </div>
+
+                  {bridgeStatus.bridge === 'authenticated' && (
+                    <>
+                      <div className="kv-grid">
+                        <div className="kv-cell">
+                          <span>Observed Stream</span>
+                          <strong>
+                            {bridgeStatus.streamPhase.toUpperCase()} ({bridgeStatus.streamBytes ?? 0} B)
+                          </strong>
+                        </div>
+                        <div className="kv-cell">
+                          <span>Observed Record</span>
+                          <strong>
+                            {bridgeStatus.recordPhase.toUpperCase()} ({bridgeStatus.recordBytes ?? 0} B)
+                          </strong>
+                        </div>
+                      </div>
+                      <div className="action-row">
+                        <button
+                          className="small-btn"
+                          onClick={() => {
+                            void bridgeClientRef.current.sendCommand('start-record').then(setBridgeStatus)
+                          }}
+                        >
+                          Start Record
+                        </button>
+                        <button
+                          className="small-btn"
+                          onClick={() => {
+                            void bridgeClientRef.current.sendCommand('stop-record').then(setBridgeStatus)
+                          }}
+                        >
+                          Stop Record
+                        </button>
+                        <button
+                          className="small-btn"
+                          onClick={() => {
+                            void bridgeClientRef.current.sendCommand('start-stream').then(setBridgeStatus)
+                          }}
+                        >
+                          Start Stream
+                        </button>
+                        <button
+                          className="small-btn"
+                          onClick={() => {
+                            void bridgeClientRef.current.sendCommand('stop-stream').then(setBridgeStatus)
+                          }}
+                        >
+                          Stop Stream
+                        </button>
+                        <button
+                          className="small-btn"
+                          onClick={() => {
+                            void bridgeClientRef.current
+                              .sendCommand('set-program-scene', { sceneName: bridgeSceneInput })
+                              .then(setBridgeStatus)
+                          }}
+                        >
+                          Set Scene: {bridgeSceneInput}
+                        </button>
+                      </div>
+                      <label className="text-control" htmlFor="input-bridge-scene">
+                        <span>Target OBS Scene Name (SetCurrentProgramScene)</span>
+                        <input
+                          id="input-bridge-scene"
+                          type="text"
+                          maxLength={80}
+                          value={bridgeSceneInput}
+                          onChange={(e) => setBridgeSceneInput(e.target.value)}
+                        />
+                      </label>
+                    </>
+                  )}
                 </div>
 
                 <div className="sub-heading">LOCAL CONTRACT VERIFIER · INDEPENDENT OBS STREAM / RECORD</div>
@@ -1314,6 +1656,96 @@ export default function App() {
                     </button>
                   </div>
                   <div className="hint">{qrStatus}</div>
+                </div>
+
+                <div className="sub-heading">NVIDIA &amp; AMD HARDWARE TELEMETRY &amp; PHASE E CHANNELS (ADR-013)</div>
+                <div className="diag-card">
+                  <div className="diag-card-header">
+                    <span>
+                      {workstationInventory
+                        ? `Win11 Inventory (${workstationInventory.cpuName ?? 'CPU'})`
+                        : 'Browser WebGL Probe (Run inventory-windows-hardware.ps1 for 64-bit VRAM)'}
+                    </span>
+                    <label className="file-btn" htmlFor="input-hw-inventory">
+                      Import Inventory JSON
+                      <input
+                        id="input-hw-inventory"
+                        type="file"
+                        accept=".json,application/json"
+                        onChange={(e) => {
+                          void handleInventoryFile(e)
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="kv-grid">
+                    <div className="kv-cell">
+                      <span>Detected GPU / Vendor</span>
+                      <strong>
+                        {activeGpuAdapter
+                          ? `${activeGpuAdapter.vendor.toUpperCase()} · ${activeGpuAdapter.name.slice(0, 32)}`
+                          : 'WebGL Unavailable'}
+                      </strong>
+                    </div>
+                    <div className="kv-cell">
+                      <span>OBS Encoder / 64-Bit VRAM</span>
+                      <strong>
+                        {activeGpuAdapter
+                          ? `${activeGpuAdapter.recommendedObsEncoder.toUpperCase()} · ${
+                              activeGpuAdapter.vramTotalBytes !== null
+                                ? `${(activeGpuAdapter.vramTotalBytes / 1024 ** 3).toFixed(1)} GiB`
+                                : 'Unprobed (Browser)'
+                            }`
+                          : 'x264-CPU'}
+                      </strong>
+                    </div>
+                    <div className="kv-cell">
+                      <span>Offline Kimodo v1.2 Gate (&lt;3 GiB)</span>
+                      <strong>{kimodoAdmission.allowed ? 'PERMITTED (IDLE)' : 'BLOCKED'}</strong>
+                    </div>
+                    <div className="kv-cell">
+                      <span>Supported Inference Backends</span>
+                      <strong>
+                        {activeGpuAdapter ? activeGpuAdapter.supportedBackends.join(', ') : 'cpu'}
+                      </strong>
+                    </div>
+                  </div>
+                  <div className="hint">{kimodoAdmission.reason}</div>
+
+                  <label className="text-control" htmlFor="select-channel-profile">
+                    <span>Phase E Single-Authority Animation Channel Profile (MA-06)</span>
+                    <select
+                      id="select-channel-profile"
+                      className="select-input"
+                      value={channelProfileId}
+                      onChange={(e) => setChannelProfileId(e.target.value)}
+                    >
+                      {Object.values(DEFAULT_CHANNEL_PROFILES).map((prof) => (
+                        <option key={prof.profileId} value={prof.profileId}>
+                          {prof.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="kv-grid">
+                    <div className="kv-cell">
+                      <span>Head Rigid 4×4</span>
+                      <strong>{activeChannelProfile.headRigidPose}</strong>
+                    </div>
+                    <div className="kv-cell">
+                      <span>52 Facial Morphs</span>
+                      <strong>{activeChannelProfile.facialMorphs}</strong>
+                    </div>
+                    <div className="kv-cell">
+                      <span>Upper Body Rig</span>
+                      <strong>{activeChannelProfile.upperBody}</strong>
+                    </div>
+                    <div className="kv-cell">
+                      <span>Lower Body &amp; Root</span>
+                      <strong>{activeChannelProfile.lowerBodyAndRoot}</strong>
+                    </div>
+                  </div>
                 </div>
               </>
             )}

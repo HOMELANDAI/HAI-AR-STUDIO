@@ -36,3 +36,16 @@ jobs:
         run: npm run check
       - name: Build
         run: npm run build
+      - name: Native C++17 contract tests (camera-host, gpu-monitor, audio2face-host)
+        run: |
+          cmake -S native/camera-host -B /tmp/hai-camera-host-ci -DHAI_WITH_KINECT=OFF
+          cmake --build /tmp/hai-camera-host-ci
+          ctest --test-dir /tmp/hai-camera-host-ci --output-on-failure
+          cmake -S native/gpu-monitor -B /tmp/hai-gpu-monitor-ci -DHAI_WITH_NVML=OFF -DHAI_WITH_DXGI=OFF
+          cmake --build /tmp/hai-gpu-monitor-ci
+          ctest --test-dir /tmp/hai-gpu-monitor-ci --output-on-failure
+          cmake -S native/audio2face-host -B /tmp/hai-a2f-host-ci -DHAI_WITH_AUDIO2FACE=OFF
+          cmake --build /tmp/hai-a2f-host-ci
+          ctest --test-dir /tmp/hai-a2f-host-ci --output-on-failure
+
+
