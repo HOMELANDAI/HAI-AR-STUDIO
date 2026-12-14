@@ -129,6 +129,8 @@ export default function App() {
   // NVIDIA & AMD Phase A Hardware Inventory & Phase E Channel Ownership (ADR-013)
   const [browserGpu] = useState(() => probeBrowserGpuAdapter())
   const [workstationInventory, setWorkstationInventory] = useState<WorkstationInventory | null>(null)
+  const [showInventoryPaste, setShowInventoryPaste] = useState(false)
+  const [inventoryPasteText, setInventoryPasteText] = useState('')
   const [channelProfileId, setChannelProfileId] = useState<string>('m1_verse_helmet')
 
   // Cross-tab observed /program telemetry (never fabricated; expires if stale > 3.5s)
@@ -345,23 +347,53 @@ export default function App() {
     event.target.value = ''
   }
 
-  const handleInventoryFile = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0]
-    if (!file) return
-    const text = await file.text()
+  const applyInventoryJsonText = (text: string, originLabel: string): boolean => {
     const parsed = parseWorkstationInventoryJson(text)
     if (parsed.ok) {
       setWorkstationInventory(parsed.inventory)
       const primary = parsed.inventory.gpus[0]
       setNotice(
-        `Imported Windows 11 hardware inventory: ${primary.name} (${primary.recommendedObsEncoder.toUpperCase()}, ${
-          primary.vramTotalBytes ? `${(primary.vramTotalBytes / 1024 ** 3).toFixed(1)} GiB VRAM` : 'VRAM unprobed'
+        `Loaded ${parsed.inventory.platform} hardware inventory (${originLabel}): ${primary.name} (${primary.recommendedObsEncoder.toUpperCase()}, ${
+          primary.vramTotalBytes !== null
+            ? `${(primary.vramTotalBytes / 1024 ** 3).toFixed(1)} GiB VRAM`
+            : 'VRAM unprobed'
         }).`,
       )
-    } else {
-      setNotice(`Hardware inventory rejected: ${parsed.error}`)
+      return true
     }
+    setNotice(`Hardware inventory rejected: ${parsed.error}`)
+    return false
+  }
+
+  const handleLoadLocalCacheInventory = async () => {
+    try {
+      const res = await fetch('/__hai/hardware-inventory.json', { cache: 'no-store' })
+      if (!res.ok) {
+        setNotice(
+          'No local .cache/hardware-inventory.json found yet. Run `npm run inventory` first, or import/paste JSON.',
+        )
+        return
+      }
+      const text = await res.text()
+      applyInventoryJsonText(text, '.cache/hardware-inventory.json')
+    } catch {
+      setNotice('Could not reach local inventory endpoint; use Import JSON File or Paste JSON instead.')
+    }
+  }
+
+  const handleInventoryFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    if (!file) return
+    const text = await file.text()
+    applyInventoryJsonText(text, file.name)
     event.target.value = ''
+  }
+
+  const handleApplyPastedInventory = () => {
+    if (applyInventoryJsonText(inventoryPasteText, 'pasted JSON')) {
+      setShowInventoryPaste(false)
+      setInventoryPasteText('')
+    }
   }
 
   // Live canonicalPoseMeters + Insta360 X4 Virtual-PTZ UV evaluation
@@ -1663,11 +1695,22 @@ export default function App() {
                   <div className="diag-card-header">
                     <span>
                       {workstationInventory
-                        ? `Win11 Inventory (${workstationInventory.cpuName ?? 'CPU'})`
-                        : 'Browser WebGL Probe (Run inventory-windows-hardware.ps1 for 64-bit VRAM)'}
+                        ? `Loaded Inventory (${workstationInventory.platform} · ${workstationInventory.cpuName ?? 'CPU'})`
+                        : 'Browser WebGL Probe (Run `npm run inventory` for 64-bit VRAM)'}
                     </span>
+                  </div>
+                  <div className="action-row">
+                    <button
+                      id="btn-load-local-inventory"
+                      className="small-btn"
+                      onClick={() => {
+                        void handleLoadLocalCacheInventory()
+                      }}
+                    >
+                      Load .cache Inventory
+                    </button>
                     <label className="file-btn" htmlFor="input-hw-inventory">
-                      Import Inventory JSON
+                      Import JSON File
                       <input
                         id="input-hw-inventory"
                         type="file"
@@ -1677,7 +1720,59 @@ export default function App() {
                         }}
                       />
                     </label>
+                    <button
+                      id="btn-toggle-paste-inventory"
+                      className="small-btn"
+                      onClick={() => setShowInventoryPaste((prev) => !prev)}
+                    >
+                      {showInventoryPaste ? 'Close Paste' : 'Paste JSON'}
+                    </button>
                   </div>
+
+                  {showInventoryPaste && (
+                    <div className="control-grid">
+                      <label className="text-control" htmlFor="textarea-hw-inventory">
+                        <span>Paste hardware-inventory.json contents from Windows 11 PowerShell</span>
+                        <textarea
+                          id="textarea-hw-inventory"
+                          rows={5}
+                          className="select-input"
+                          style={{ fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                          placeholder='{"schemaId":"hai-workstation-inventory-v1", ...}'
+                          value={inventoryPasteText}
+                          onChange={(e) => setInventoryPasteText(e.target.value)}
+                        />
+                      </label>
+                      <div className="action-row">
+                        <button
+                          id="btn-apply-pasted-inventory"
+                          className="small-btn"
+                          onClick={handleApplyPastedInventory}
+                        >
+                          Apply Pasted Inventory
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {workstationInventory && (
+                    <div className="kv-grid">
+                      <div className="kv-cell">
+                        <span>Host Platform &amp; Cores</span>
+                        <strong>
+                          {workstationInventory.platform} · {workstationInventory.logicalCores ?? '?'} threads
+                        </strong>
+                      </div>
+                      <div className="kv-cell">
+                        <span>System Physical RAM</span>
+                        <strong>
+                          {workstationInventory.totalRamBytes !== null
+                            ? `${(workstationInventory.totalRamBytes / 1024 ** 3).toFixed(1)} GiB`
+                            : 'Unprobed'}
+                        </strong>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="kv-grid">
                     <div className="kv-cell">

@@ -35,9 +35,10 @@ This repository is the **source of truth for executable code**. Research finding
    ```bash
    npm ci
    ```
-3. Prepare pinned local MediaPipe `0.10.21` WASM and `face_landmarker.task` (required before face tracking on `/program`, gitignored under `public/vision/`):
+3. Prepare pinned local MediaPipe `0.10.21` WASM + `face_landmarker.task` (gitignored under `public/vision/`) and capture the local workstation hardware inventory (`.cache/hardware-inventory.json`):
    ```bash
    npm run setup:vision
+   npm run inventory
    ```
 4. Start the local studio server (`127.0.0.1` only) and optional loopback OBS Producer Bridge:
    ```bash
