@@ -1,0 +1,6 @@
+# HAI Knowledge — application-first reference shelf
+
+Read `../codex/BUILD_HANDOFF.md` first, then `../research/OUTSIDE_REVIEW_INTEGRATION_2026-12-04.md`, `../acceptance/PROGRAM_PREFLIGHT.md`, and `addendum-2026-12-03/README.md` (`MODULAR_PROVIDER_ARCHITECTURE.md`, `SPATIAL_CALIBRATION_ALIGNMENT.md`, `ACCEPTANCE_TESTS.md`, `SOURCE_AND_INTEGRATION_LEDGER.md`). Additional optional-runtime research analyses live in `../research/` (`ARCORE_RAW_DEPTH_CODELAB_SOURCE_ANALYSIS.md`, `ARCORE_CLOUD_ANCHORS_CODELAB_SOURCE_ANALYSIS.md`, `NIANTIC_SPATIAL_DEPTH_MESHING_OCCLUSION_SOURCE_ANALYSIS.md`).
+
+The copied practical references and source registries derive from the available HAI ARcore v1.7 and OBS corpus. They are historical research, not mandatory runtime dependencies or hardware certification. Newer review decisions take precedence over old examples. The complete available ARcore and OBS reference snapshots are supplied in the separate Codex desktop handoff package; this repository shelf deliberately includes the application-focused subset. Keep canonical SK/KU IDs; no duplicate skills. Do not introduce native/mobile/world SDKs until a defined feature needs one. No private assets or secrets.
+

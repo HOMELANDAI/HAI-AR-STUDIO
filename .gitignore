@@ -8,3 +8,6 @@ coverage/
 .DS_Store
 *.log
 .cache/
+public/vision/
+.review-test-build/
+build/

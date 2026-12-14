@@ -1,0 +1,106 @@
+TAP version 13
+# Subtest: column-major canonical cm -> meter basis conversion, not asset scale x100
+ok 1 - column-major canonical cm -> meter basis conversion, not asset scale x100
+  ---
+  duration_ms: 2.359575
+  type: 'test'
+  ...
+# Subtest: reject reflected, transposed, NaN, nonuniform, behind-camera or missing matrices
+ok 2 - reject reflected, transposed, NaN, nonuniform, behind-camera or missing matrices
+  ---
+  duration_ms: 0.425285
+  type: 'test'
+  ...
+# Subtest: preserve actual plate aspect for landscape and portrait output
+ok 3 - preserve actual plate aspect for landscape and portrait output
+  ---
+  duration_ms: 0.437571
+  type: 'test'
+  ...
+# Subtest: exact coherent sample accepted; lost result remains null
+ok 4 - exact coherent sample accepted; lost result remains null
+  ---
+  duration_ms: 0.201306
+  type: 'test'
+  ...
+# Subtest: reject out-of-order, old session, wrong resolution, future and stale samples
+ok 5 - reject out-of-order, old session, wrong resolution, future and stale samples
+  ---
+  duration_ms: 1.396308
+  type: 'test'
+  ...
+# Subtest: v5 exact request names
+ok 6 - v5 exact request names
+  ---
+  duration_ms: 0.145763
+  type: 'test'
+  ...
+# Subtest: already-running attach and start event both require subsequent progress
+ok 7 - already-running attach and start event both require subsequent progress
+  ---
+  duration_ms: 0.340517
+  type: 'test'
+  ...
+# Subtest: stream reconnect does not stop record; record pause does not stop stream
+ok 8 - stream reconnect does not stop record; record pause does not stop stream
+  ---
+  duration_ms: 0.17011
+  type: 'test'
+  ...
+# Subtest: event revision and connection epoch reject delayed polls
+ok 9 - event revision and connection epoch reject delayed polls
+  ---
+  duration_ms: 0.272941
+  type: 'test'
+  ...
+# Subtest: stalls, expired polls, invalid status and reset counters fail closed
+ok 10 - stalls, expired polls, invalid status and reset counters fail closed
+  ---
+  duration_ms: 0.554766
+  type: 'test'
+  ...
+# Subtest: local admission rejects foreign origin, DNS rebinding, missing origin, and remote peers
+ok 11 - local admission rejects foreign origin, DNS rebinding, missing origin, and remote peers
+  ---
+  duration_ms: 0.253846
+  type: 'test'
+  ...
+# Subtest: constant-time token comparison and command role allowlist
+ok 12 - constant-time token comparison and command role allowlist
+  ---
+  duration_ms: 0.728965
+  type: 'test'
+  ...
+# Subtest: signed approved revision returns reference only; replay rejected
+ok 13 - signed approved revision returns reference only; replay rejected
+  ---
+  duration_ms: 2.809409
+  type: 'test'
+  ...
+# Subtest: reject tampering, expiry, wrong audience, unapproved rev, wrong role, algorithm downgrade and arbitrary URL
+ok 14 - reject tampering, expiry, wrong audience, unapproved rev, wrong role, algorithm downgrade and arbitrary URL
+  ---
+  duration_ms: 2.910427
+  type: 'test'
+  ...
+# Subtest: stopping event cannot be promoted to live by residual output progress
+ok 15 - stopping event cannot be promoted to live by residual output progress
+  ---
+  duration_ms: 0.138002
+  type: 'test'
+  ...
+# Subtest: bounded timing window rejects invalid durations and clears
+ok 16 - bounded timing window rejects invalid durations and clears
+  ---
+  duration_ms: 0.23244
+  type: 'test'
+  ...
+1..16
+# tests 16
+# suites 0
+# pass 16
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 134.737692
